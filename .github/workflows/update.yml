@@ -1,7 +1,7 @@
 # 每交易日自动更新数据：深交所快照 + 上交所近 N 日 + Tushare 当日 → 重算序列 → 重建 site/
 #
 # 触发：
-#   · schedule           工作日 UTC 13:30（≈ 北京时间 21:30，份额数据已更新）+ 次日 UTC 00:30 兜底
+#   · schedule           工作日 UTC 15:00（北京时间 23:00）+ 周一至周六 UTC 02:00（北京时间 10:00）
 #   · workflow_dispatch  手动，可选 lookback（上交所回溯天数）
 #
 # 产物：site/ 下的静态站点 + site/data/*.json（会被自动提交回仓库）；
@@ -87,22 +87,6 @@ jobs:
             npm install --no-audit --no-fund --package-lock=false
           fi
 
-      # 冷启动兜底：没有缓存时下载数据库种子（Release 资产），避免全量回补几十分钟
-      - name: 数据库种子兜底
-        if: hashFiles('data/etf.db') == ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -e
-          echo "没有 data/etf.db，尝试下载种子…"
-          if gh release download db-seed --repo "$GITHUB_REPOSITORY" --pattern 'etf-db.sqlite.gz' --dir /tmp/seed 2>/dev/null; then
-            gunzip -c /tmp/seed/etf-db.sqlite.gz > data/etf.db
-            echo "::notice::已使用数据库种子恢复（$(du -h data/etf.db | cut -f1)），本次只做增量"
-          else
-            echo "::notice::没有可用种子，将执行全量回补（首次可能较久）"
-          fi
-
       - name: 恢复 SQLite 缓存
         id: db-restore
         uses: actions/cache/restore@v4
@@ -111,6 +95,30 @@ jobs:
           key: etf-db-v3-${{ github.run_id }}
           restore-keys: |
             etf-db-v3-
+
+      - name: 验证缓存，必要时恢复数据库种子
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -f data/etf.db ] && node scripts/check-db.mjs data/etf.db; then
+            exit 0
+          fi
+          if [ -f data/etf.db ]; then
+            echo "::warning::缓存数据库无效，将尝试种子"
+            rm -f data/etf.db data/etf.db-wal data/etf.db-shm
+          fi
+          seed=$(mktemp -d)
+          trap 'rm -rf "$seed"' EXIT
+          if gh release download db-seed --repo "$GITHUB_REPOSITORY" --pattern 'etf-db.sqlite.gz' --dir "$seed" &&
+             gunzip -c "$seed/etf-db.sqlite.gz" > "$seed/etf.db" &&
+             node scripts/check-db.mjs "$seed/etf.db"; then
+            mv "$seed/etf.db" data/etf.db
+            echo "::notice::已使用数据库种子恢复"
+          else
+            echo "::warning::没有可用种子，将执行全量回补"
+          fi
 
       - name: 报告缓存的数据库
         run: |
@@ -213,10 +221,14 @@ jobs:
         continue-on-error: true
         run: node scripts/probe-publish.mjs
 
-      - name: 三源交叉校验（保持 quality.json 新鲜）
+      - name: 份额交叉校验（保持 quality.json 新鲜）
         if: success() && github.ref == 'refs/heads/master'
         continue-on-error: true
         run: npm run reconcile -- --days 5 || echo "::warning::交叉校验未通过或不可用，继续提交流程"
+
+      - name: 刷新站点的数据质量报告
+        if: success() && github.ref == 'refs/heads/master'
+        run: SKIP_VITE=1 npm run build
 
       # 只提交站点与载荷 JSON。data/etf.db、data/shares/、data/lastrun.json 都在 .gitignore 里。
       # 这里故意写显式文件名而不用 data/*.json：shell 会先把 data/*.json 展开成真实文件名
@@ -248,7 +260,16 @@ jobs:
 
           # 与真人同时推送时会被顶回，多给几次机会并带退避
           for i in 1 2 3 4 5 6; do
-            if git pull --rebase --autostash origin "$BR" 2>/dev/null; then
+            if ! git fetch origin "$BR"; then
+              sleep "$((i * 3))"
+              continue
+            fi
+            upstream=$(git rev-parse FETCH_HEAD)
+            if ! git diff --quiet "$GITHUB_SHA" "$upstream" -- web lib scripts server package.json package-lock.json vite.config.mjs data/classification-v2.json data/universe.json; then
+              echo "::error::流水线运行期间代码已更新，不能提交或发布旧版构建结果"
+              exit 1
+            fi
+            if git rebase --autostash "$upstream" 2>/dev/null; then
               if git push origin "HEAD:$BR"; then echo "已推送（第 $i 次尝试）"; exit 0; fi
             else
               echo "rebase 冲突，保留本次生成的数据后继续"
@@ -256,7 +277,7 @@ jobs:
               # 解决冲突后立刻校验：宁可这一步失败，也不要把带冲突标记的数据推上去
               node scripts/repair-generated.mjs --fix
               git add -A data/series.json data/quality.json site
-              GIT_EDITOR=true git rebase --continue || { git rebase --abort || true; }
+              GIT_EDITOR=true git rebase --continue || { git rebase --abort; exit 1; }
               if git push origin "HEAD:$BR"; then echo "已推送（解决冲突后，第 $i 次尝试）"; exit 0; fi
             fi
             echo "第 $i 次未成功，$((i * 3)) 秒后重试…"
@@ -304,6 +325,9 @@ jobs:
 
   deploy:
     needs: update
+    concurrency:
+      group: ebbflow-pages-deploy
+      cancel-in-progress: false
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment:

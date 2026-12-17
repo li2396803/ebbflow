@@ -255,9 +255,9 @@ export function parseArgs(argv) {
   return a;
 }
 
-async function fetchTs(date, dbTs) {
+async function fetchTs(date, dbTs, fetchShares) {
   try {
-    const live = await shareOnDate(date);
+    const live = await fetchShares(date);
     const m = new Map();
     for (const [c, w] of live) if (UNIVERSE_SET.has(c) && Number.isFinite(w)) m.set(c, w);
     if (m.size) return { map: m, from: "live", error: null };
@@ -270,8 +270,16 @@ async function fetchTs(date, dbTs) {
   }
 }
 
-export async function reconcile(args = parseArgs([])) {
-  const db = openDb();
+export async function reconcile(args = parseArgs([]), { dbFile, fetchShares = shareOnDate } = {}) {
+  const db = openDb(dbFile);
+  try {
+    return await reconcileDb(db, args, fetchShares);
+  } finally {
+    db.close();
+  }
+}
+
+async function reconcileDb(db, args, fetchShares) {
   const all = allDates(db);
   if (!all.length) {
     log("警告：share 表没有数据，无法校验（先跑 scripts/backfill.mjs）");
@@ -306,7 +314,7 @@ export async function reconcile(args = parseArgs([])) {
   for (const date of dates) {
     const rows = shareRows(db, date);
     const { sse, szse, exchange, dbTs, exchangeSrc } = splitDay(rows);
-    const tsSide = await fetchTs(date, dbTs);
+    const tsSide = await fetchTs(date, dbTs, fetchShares);
     tsFromCount[tsSide.from] = (tsFromCount[tsSide.from] || 0) + 1;
 
     // 当天交易所侧可用性决定 onlyTs 是否算差异：没有 sse 行 ⇒ 沪市不可达；没有 szse 行 ⇒ 深市不可达
@@ -361,6 +369,9 @@ export async function reconcile(args = parseArgs([])) {
   }
 
   const totalCompared = tot.both;
+  const unavailable = totalCompared === 0;
+  const diverged = tot.gt1 + subInconsistent;
+  const code = unavailable ? 2 : diverged ? 1 : 0;
   const worstCode = days
     .flatMap((d) => d.mismatch.byCode)
     .sort((a, b) => Math.abs(b.relPct ?? 0) - Math.abs(a.relPct ?? 0))[0] ?? null;
@@ -404,8 +415,8 @@ export async function reconcile(args = parseArgs([])) {
     worstCode,
     worstSub: worstSub ? { sub: worstSub.sub, relPct: worstSub.relPct, note: worstSub.note } : null,
     tolerance: { identical: 1e-6, bucket01Pct: 0.001, bucket1Pct: 0.01 },
-    diverged: tot.gt1 + subInconsistent,
-    ok: tot.gt1 === 0 && subInconsistent === 0,
+    diverged,
+    ok: unavailable ? null : code === 0,
   };
   const quality = { generatedAt: summary.generatedAt, days, summary, jumps: jumpsInfo };
 
@@ -417,18 +428,13 @@ export async function reconcile(args = parseArgs([])) {
     written = Math.min(dbRows.length, 5000);
   }
 
-  // 退出码：无法校验 → 2；有 >1% 分歧 → 1；否则 0
-  let code = 0;
-  if (tsFromCount.unavailable === dates.length) code = 2;
-  else if (tot.gt1 > 0 || subInconsistent > 0) code = 1;
-
   if (args.write) {
     recordRun(db, {
       at: new Date().toISOString(),
       kind: "reconcile",
       ok: code === 0,
       stats: { days: days.length, compared: tot, subs: summary.subs, tsSource: tsFromCount, code },
-      err: code === 2 ? "tushare 不可用" : null,
+      err: unavailable ? "没有可比的交易所与 Tushare 份额记录" : null,
     });
   }
 
@@ -445,15 +451,15 @@ export async function reconcile(args = parseArgs([])) {
       );
     if (tot.gt1 || worstCode) log(`最大单只分歧：${worstCode.code}（${worstCode.sub ?? "未归类"}）交易所 ${worstCode.exchange} vs ts ${worstCode.ts}，偏离 ${worstCode.relPct}%`);
     log(`小类层：可比 ${subBoth} 项，不一致 ${subInconsistent} 项，单源 ${subSingle} 项`);
-    if (subInconsistent && worstSub) log(`最大小类分歧：${worstSub.sub} 偏离 ${worstSub.relPct}%（${worstSub.note}）`);
-    else log(`小类层：同篮子（公共成分）两侧 86 项全部在容差内`);
+    if (!subBoth) log(`小类层：没有可比的公共成分`);
+    else if (subInconsistent && worstSub) log(`最大小类分歧：${worstSub.sub} 偏离 ${worstSub.relPct}%（${worstSub.note}）`);
+    else log(`小类层：同篮子（公共成分）${subBoth} 项全部在容差内`);
     if (jumpsInfo && !jumpsInfo.error) log(`可疑跳变（±30%）：${jumpsInfo.total} 处，其中未知原因 ${jumpsInfo.unknown} 处`);
     log(`ts 来源：现抓 ${tsFromCount.live} 天 / 库内 ${tsFromCount.db} 天 / 不可用 ${tsFromCount.unavailable} 天`);
     const verdict = code === 1 ? "（存在 >1% 分歧）" : code === 2 ? "（无法校验）" : "（容差内）";
     if (args.write) log(`写入：reconcile 表 ${written} 行，${path.relative(ROOT, args.out)}｜退出码 ${code}${verdict}`);
     else log(`未写入（--no-write）：reconcile 表与 quality.json 均未更新｜退出码 ${code}${verdict}`);
   }
-  db.close();
   return { code, quality, written };
 }
 

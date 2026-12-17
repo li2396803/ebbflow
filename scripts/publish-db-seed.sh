@@ -8,12 +8,11 @@ TAG="${TAG:-db-seed}"
 
 [ -f data/etf.db ] || { echo "缺少 data/etf.db"; exit 1; }
 
-# WAL 先落盘，避免快照丢最新事务
-node -e 'const {DatabaseSync}=require("node:sqlite");const d=new DatabaseSync("data/etf.db");d.exec("PRAGMA wal_checkpoint(TRUNCATE)");d.close()'
-
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
-gzip -9 -c data/etf.db > "$TMP/etf-db.sqlite.gz"
+# 原库写入与压缩可能并发。先生成独立一致快照并通过 SQLite 完整性校验，才允许上传。
+node scripts/snapshot-db.mjs data/etf.db "$TMP/etf-db.sqlite"
+gzip -9 -c "$TMP/etf-db.sqlite" > "$TMP/etf-db.sqlite.gz"
 SIZE=$(du -h "$TMP/etf-db.sqlite.gz" | cut -f1)
 
 if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then

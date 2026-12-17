@@ -26,6 +26,8 @@ export function toast(msg, kind = "info", ms = 2600) {
    浮层：mask + panel 成对管理，支持叠层 Esc 关闭、滚动锁、焦点还原
    ========================================================================== */
 const stack = [];
+/** @type {WeakMap<HTMLElement, ReturnType<typeof setTimeout>>} */
+const pendingHide = new WeakMap();
 let lockCount = 0;
 
 function lockScroll(on) {
@@ -60,6 +62,8 @@ function lockScroll(on) {
 export function openOverlay(mask, panel, opt = {}) {
   if (!mask || !panel) return;
   if (stack.some((s) => s.panel === panel)) return;
+  clearTimeout(pendingHide.get(mask));
+  pendingHide.delete(mask);
   const prevFocus = /** @type {HTMLElement|null} */ (document.activeElement);
   mask.hidden = false;
   panel.hidden = false;
@@ -75,21 +79,23 @@ export function openOverlay(mask, panel, opt = {}) {
     onClose: opt.onClose,
     close: () => closeOverlay(panel),
     release: () => {
+      clearTimeout(focusTimer);
       releaseTrap();
       lockScroll(false);
       mask.dataset.open = "0";
       panel.dataset.open = "0";
-      setTimeout(() => {
+      pendingHide.set(mask, setTimeout(() => {
+        pendingHide.delete(mask);
         mask.hidden = true;
         panel.hidden = true;
-      }, 230);
+      }, 230));
       try {
         prevFocus?.focus?.({ preventScroll: true });
       } catch (e) {}
     },
   };
   stack.push(entry);
-  setTimeout(() => {
+  const focusTimer = setTimeout(() => {
     const target =
       (opt.initialFocus && panel.querySelector(opt.initialFocus)) ||
       panel.querySelector("input,button,[tabindex='0']") ||
@@ -105,8 +111,8 @@ export function closeOverlay(panel) {
   const i = stack.findIndex((s) => s.panel === panel);
   if (i < 0) return;
   const [entry] = stack.splice(i, 1);
-  entry.onClose?.();
   entry.release();
+  entry.onClose?.();
 }
 
 export function closeTopOverlay() {

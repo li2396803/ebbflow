@@ -2278,8 +2278,7 @@ function wireEvents() {
     }
     if (closest("[data-open-quality]")) {
       ui.closePopover();
-      initQuality(app);
-      document.getElementById("btnQuality")?.click();
+      void detail.openQuality(app);
       return;
     }
     if (closest("[data-set-theme]")) {
@@ -2760,6 +2759,7 @@ async function boot() {
    分类口径切换（v2 ↔ 原看板）
    ========================================================================== */
 const TAX_LABEL = { v2: "新版分类", legacy: "原看板口径" };
+let taxonomySwitching = false;
 
 function setGlobalLoading(on, text = "") {
   const bar = document.getElementById("globalBar");
@@ -2808,7 +2808,8 @@ function resetTaxonomyState() {
 }
 
 async function switchTaxonomy(next, { silent = false } = {}) {
-  if (next === state.taxonomy) return;
+  if (taxonomySwitching || next === state.taxonomy || !(next === "v2" || next === "legacy")) return;
+  taxonomySwitching = true;
   const from = state.taxonomy;
   state.taxonomy = next;
   try {
@@ -2856,6 +2857,7 @@ async function switchTaxonomy(next, { silent = false } = {}) {
     app.ready = true;
     document.documentElement.setAttribute("data-app-ready", "1");
   } finally {
+    taxonomySwitching = false;
     setGlobalLoading(false);
   }
 }

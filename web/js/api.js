@@ -31,6 +31,7 @@ function mayHaveService() {
 }
 
 const cache = new Map(); // key -> data
+let cacheGeneration = 0;
 const inflight = new Map(); // key -> Promise
 const errors = []; // 失败记录（用于错误态与诊断）
 
@@ -165,6 +166,12 @@ function paths(key) {
 export function load(key) {
   // 缓存键带上口径，避免两套 taxonomy 串数据
   const base = TAX_BASE;
+  const generation = cacheGeneration;
+  const ensureCurrent = () => {
+    if (base !== TAX_BASE || generation !== cacheGeneration) {
+      throw new ApiError("缓存已失效，丢弃过期响应", { stale: true, key });
+    }
+  };
   // 防御：另一个口径的 catKey 不要用当前目录去请求（切口径瞬间的延迟调用会产生 404）
   if (key.startsWith("charts:")) {
     const cat = key.slice(7);
@@ -188,6 +195,7 @@ export function load(key) {
         if (e?.name === "AbortError" || /HTTP 4/.test(String(e?.message))) throw e;
         // 网络错误 / 超时：退避 300ms 重试一次
         await sleep(RETRY_DELAY);
+        ensureCurrent();
         return await getJSON(url);
       }
     };
@@ -195,23 +203,23 @@ export function load(key) {
     try {
       const data = await attempt(staticUrl);
       if (!data || typeof data !== "object") throw new Error("空数据");
-      if (base !== TAX_BASE) throw new ApiError("已切换分类口径，丢弃过期响应", { stale: true, key });
+      ensureCurrent();
       net.mode = net.mode === "live" ? "live" : "static";
       cache.set(cacheKey, data);
       return data;
     } catch (e) {
-      if (e?.detail?.stale) throw e;
+      ensureCurrent();
       staticErr = e;
     }
     try {
       const data = await attempt(apiUrl);
       if (!data || typeof data !== "object") throw new Error("空数据");
-      if (base !== TAX_BASE) throw new ApiError("已切换分类口径，丢弃过期响应", { stale: true, key });
+      ensureCurrent();
       net.mode = "live";
       cache.set(cacheKey, data);
       return data;
     } catch (apiErr) {
-      if (apiErr?.detail?.stale) throw apiErr;
+      ensureCurrent();
       const msg = `无法加载 ${key}：静态(${staticErr?.message || "失败"}) / 服务(${apiErr?.message || "失败"})`;
       net.lastError = msg;
       errors.push({ key, staticUrl, apiUrl, staticErr: staticErr?.message, apiErr: apiErr?.message });
@@ -260,6 +268,7 @@ export async function refresh() {
 
 /** 清空缓存（refresh 后重新拉取） */
 export function clearCache() {
+  cacheGeneration++;
   cache.clear();
   inflight.clear();
 }

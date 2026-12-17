@@ -78,7 +78,7 @@ export async function backfillTushare(db, { from, to, limit = 0, dryRun = false,
     if (doneSet.has(code)) return true;
     if (!resume || !totalDates) return false;
     // 库内 ts 行已覆盖区间 ≥90% 的交易日 → 视为补过（新发基金上市晚，首轮会重抓一次，之后记入 meta 就不再抓）
-    return (countTs.get(code, from, to)?.n ?? 0) >= Math.floor(totalDates * 0.9);
+    return (countTs.get(code, from, to)?.n ?? 0) >= Math.ceil(totalDates * 0.9);
   };
 
   const codes = (typeof etfCodes === "function" ? etfCodes(db) : []).length ? etfCodes(db) : [];

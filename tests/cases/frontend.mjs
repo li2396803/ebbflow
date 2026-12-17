@@ -1,0 +1,108 @@
+import { assert, assertEq, assertMatch, test } from "../framework.mjs";
+import { clearCache, isStale, load, peek, setTaxonomy } from "../../web/js/api.js";
+
+function panelFixture() {
+  const panel = Object.assign(new EventTarget(), {
+    dataset: {}, hidden: true, querySelector: () => null, focus: () => {},
+  });
+  const mask = { dataset: {}, hidden: true, querySelector: () => panel };
+  const body = { innerHTML: "" };
+  const foot = { textContent: "" };
+  return { panel, mask, body, foot };
+}
+
+async function withDrawer(run) {
+  const fixture = panelFixture();
+  const { mask, body, foot, panel } = fixture;
+  const oldDocument = globalThis.document;
+  const oldWindow = globalThis.window;
+  try {
+    globalThis.document = Object.assign(new EventTarget(), {
+      getElementById: (id) => ({ qMask: mask, qBody: body, qFoot: foot })[id] ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      body: { style: {} },
+      documentElement: { clientWidth: 900 },
+      activeElement: null,
+    });
+    globalThis.window = { innerWidth: 900 };
+    const { openQuality } = await import("../../web/js/detail.js");
+    const { closeOverlay } = await import("../../web/js/ui.js");
+    try {
+      await run(fixture, openQuality, closeOverlay);
+    } finally {
+      closeOverlay(panel);
+    }
+  } finally {
+    globalThis.document = oldDocument;
+    globalThis.window = oldWindow;
+  }
+}
+
+test("质量面板：一致率只涵盖共同记录，预期单源与实际来源覆盖单列", async () => {
+  await withDrawer(async ({ body }, openQuality) => {
+    const source = { sse: { codes: 746 }, szse: { codes: 0 }, ts: { codes: 1506 } };
+    const q = {
+      summary: { checked: 3730, agree: 3730, ok: true, onlyTs: 0, onlyTsExpected: 3801 },
+      days: [{ date: "2026-12-10", count: 0 }, { date: "2026-12-11", count: 0 }],
+      detail: { days: [{ perSource: source }, { perSource: source }] },
+    };
+    await openQuality({ quality: q });
+    assertMatch(body.innerHTML, /3,730 \/ 3,730 条完全一致/);
+    assertMatch(body.innerHTML, /仅 Tushare（预期单源） 3,801/);
+    assertMatch(body.innerHTML, /仅 Tushare（非预期） 0/);
+    assertMatch(body.innerHTML, /深交所有记录 0\/2 天/);
+    assertMatch(body.innerHTML, /上交所有记录 2\/2 天/);
+    assert(!body.innerHTML.includes("三源校验通过"), "未参与的来源不能视为通过");
+    q.detail.days[1].perSource = { ...source, szse: { codes: 200 } };
+    await openQuality({ quality: q });
+    assertMatch(body.innerHTML, /深交所有记录 1\/2 天/);
+  });
+});
+
+test("质量面板：无交集不显示通过率，旧快照缺失来源时不显示零覆盖", async () => {
+  await withDrawer(async ({ body, foot }, openQuality) => {
+    await openQuality({
+      quality: { summary: { checked: 0, agree: 0, ok: true, rates: { identical: null } }, days: [] },
+    });
+    assertMatch(body.innerHTML, /无可比对记录/);
+    assertMatch(foot.textContent, /数值差异 —/);
+    assert(!body.innerHTML.includes('class="unit">%</span>'));
+    assert(!body.innerHTML.includes("存在分歧"));
+    assert(!body.innerHTML.includes("有记录 0/"));
+  });
+});
+
+test("浮层：关闭动画结束前重开，不会被上一次关闭的计时器隐藏", async () => {
+  await withDrawer(async ({ panel, mask }, openQuality, closeOverlay) => {
+    const app = { quality: { summary: {}, days: [] } };
+    await openQuality(app);
+    closeOverlay(panel);
+    await openQuality(app);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assertEq(panel.hidden, false);
+    assertEq(mask.hidden, false);
+    assertEq(panel.dataset.open, "1");
+  });
+});
+
+test("数据缓存：失效前的慢请求不能覆盖已加载的新响应", async () => {
+  const previousFetch = globalThis.fetch;
+  const json = (snapshot) => new Response(JSON.stringify({ snapshot }), { headers: { "content-type": "application/json" } });
+  let finishOld;
+  try {
+    setTaxonomy("v2");
+    clearCache();
+    globalThis.fetch = () => new Promise((resolve) => { finishOld = resolve; });
+    const old = load("market").catch((e) => e);
+    clearCache();
+    globalThis.fetch = async () => json("new");
+    assertEq((await load("market")).snapshot, "new");
+    finishOld(json("old"));
+    assert(isStale(await old));
+    assertEq(peek("market").snapshot, "new");
+  } finally {
+    globalThis.fetch = previousFetch;
+    clearCache();
+  }
+});

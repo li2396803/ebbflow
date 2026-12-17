@@ -908,13 +908,24 @@ function renderQuality(q) {
   const s = q.summary || {};
   const days = Array.isArray(q.days) ? q.days : [];
   const bad = days.filter((d) => d.count > 0);
-  const rate = s.checked ? ((s.agree ?? 0) / s.checked) * 100 : null;
+  const hasComparison = s.checked > 0;
+  const rate = hasComparison ? ((s.agree ?? 0) / s.checked) * 100 : null;
+  const status = !hasComparison ? "无可比对记录" : s.ok === true ? "未触发校验告警" : s.ok === false ? "存在分歧" : "校验结论不可用";
+  const sourceDays = Array.isArray(q.detail?.days) ? q.detail.days : [];
+  // 老的数据包没有逐日来源信息，不应把未知覆盖率显示成 0。
+  const sourceCoverage = [["sse", "上交所"], ["szse", "深交所"], ["ts", "Tushare"]]
+    .map(([key, label]) => {
+      if (!sourceDays.length || sourceDays.some((d) => !Number.isFinite(d?.perSource?.[key]?.codes))) return "";
+      const available = sourceDays.filter((d) => d.perSource[key].codes > 0).length;
+      return `<span class="chip chip--line">${label}有记录 ${available}/${sourceDays.length} 天</span>`;
+    })
+    .join("");
   body.innerHTML = `
     <div class="grid grid--2" style="gap:var(--sp-3)">
       <div class="kpi" style="padding:var(--sp-3) var(--sp-4)">
         <div class="kpi-label">校验一致率</div>
-        <div class="kpi-val num" style="font-size:var(--fs-xl)">${rate != null ? rate.toFixed(2) : "—"}<span class="unit">%</span></div>
-        <div class="kpi-foot">${esc(cnum(s.agree, 0))} / ${esc(cnum(s.checked, 0))} 条通过</div>
+        <div class="kpi-val num" style="font-size:var(--fs-xl)">${rate != null ? `${rate.toFixed(2)}<span class="unit">%</span>` : "—"}</div>
+        <div class="kpi-foot">${hasComparison ? `${esc(cnum(s.agree, 0))} / ${esc(cnum(s.checked, 0))} 条完全一致` : "没有共同记录可计算一致率"}</div>
       </div>
       <div class="kpi" style="padding:var(--sp-3) var(--sp-4)">
         <div class="kpi-label">存在差异的交易日</div>
@@ -925,19 +936,21 @@ function renderQuality(q) {
       </div>
     </div>
     <div class="filterbar" style="margin:var(--sp-3) 0;gap:var(--sp-2)">
-      <span class="chip ${s.ok ? "chip--up" : "chip--warn"}">${s.ok ? "三源校验通过" : "存在分歧"}</span>
+      <span class="chip ${hasComparison && s.ok === true ? "chip--up" : "chip--warn"}">${status}</span>
       <span class="chip chip--line">仅交易所 ${esc(cnum(s.onlyExchange, 0))}</span>
-      <span class="chip chip--line">仅 Tushare ${esc(cnum(s.onlyTs, 0))}</span>
+      <span class="chip chip--line">仅 Tushare（非预期） ${esc(cnum(s.onlyTs, 0))}</span>
+      <span class="chip chip--line">仅 Tushare（预期单源） ${esc(cnum(s.onlyTsExpected, 0))}</span>
+      ${sourceCoverage}
       ${
-        s.rates
-          ? `<span class="chip chip--line">完全一致 ${esc(((s.rates.identical || 0) * 100).toFixed(2))}%</span>`
+        hasComparison && Number.isFinite(s.rates?.identical)
+          ? `<span class="chip chip--line">完全一致 ${esc((s.rates.identical * 100).toFixed(2))}%</span>`
           : ""
       }
       ${s.range ? `<span class="chip chip--line">校验区间 ${esc(s.range[0])} ~ ${esc(s.range[1])}</span>` : ""}
     </div>
     <div class="notice" style="margin:0 0 var(--sp-3)">
       <svg aria-hidden="true"><use href="#i-info"/></svg>
-      <span>校验口径：把「成分 ETF 合计（按份额×净值折算）」与交易所披露的同名小类口径对比，容差外记为差异。差异通常来自停牌、净值缺失或成分变更，属正常现象。${
+      <span>校验口径：对比交易所和 Tushare 同日、同代码的 ETF 份额；小类只比较两侧共有成分。单源记录不参与一致率计算，也不计为数值差异。${
         s.worstSub?.sub ? `本轮偏离最大的小类：${esc(s.worstSub.sub)}（${esc(s.worstSub.note || "")}）。` : ""
       }</span>
     </div>
@@ -961,12 +974,12 @@ function renderQuality(q) {
             </tr>`
                   )
                   .join("")
-              : `<tr><td colspan="3">${emptyState("没有差异记录", "该数据包未提供逐日差异，或最近区间完全一致。")}</td></tr>`
+              : `<tr><td colspan="3">${emptyState("没有逐日报告", "该数据包未提供逐日比对结果。")}</td></tr>`
           }
         </tbody>
       </table>
     </div>`;
   if (foot) {
-    foot.textContent = `数据生成 ${esc((q.generatedAt || "").slice(0, 10))} · 差异 ${esc(cnum(s.disagree, 0))} 条`;
+    foot.textContent = `数据生成 ${(q.generatedAt || "").slice(0, 10) || "—"} · 数值差异 ${hasComparison ? cnum(s.disagree, 0) + " 条" : "—"}`;
   }
 }

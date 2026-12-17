@@ -8,7 +8,7 @@
 //   GET  /api/index             搜索索引
 //   GET  /api/quality           数据质量/交叉校验摘要
 //   GET  /api/status            服务与刷新状态
-//   POST /api/refresh           手动触发一次增量更新
+//   GET/POST /api/refresh           手动触发一次增量更新
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -31,6 +31,7 @@ const MIME = {
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".csv": "text/csv; charset=utf-8",
+  ".webmanifest": "application/manifest+json",
 };
 const CACHE_TTL = 45_000;
 const DATA_DIR = path.join(SITE, "data");
@@ -39,13 +40,30 @@ const DATA_DIR = path.join(SITE, "data");
 const fileCache = new Map();
 const gzCache = new Map(); // path -> { mtimeMs, raw, gz }
 
+/** 选择实际可用且未被客户端禁用的编码。未指定 identity 权重时优先压缩。 */
+function chooseEncoding(header, compressible) {
+  const q = new Map();
+  for (const item of (header || "").toLowerCase().split(",")) {
+    const [name, ...params] = item.trim().split(";");
+    if (!name) continue;
+    const weight = params.map((p) => p.trim()).find((p) => p.startsWith("q="));
+    const n = weight === undefined ? 1 : Number(weight.slice(2));
+    q.set(name, Number.isFinite(n) && n >= 0 && n <= 1 ? n : 0);
+  }
+  const weight = (name) => q.get(name) ?? q.get("*") ?? 0;
+  const codings = compressible ? ["br", "gzip"].filter((n) => weight(n) > 0).sort((a,b) => weight(b)-weight(a)) : [];
+  const identity = q.get("identity") ?? (q.get("*") === 0 ? 0 : 1);
+  if (codings.length && (!q.has("identity") || weight(codings[0]) >= identity)) return codings[0];
+  return identity > 0 ? "identity" : null;
+}
+
 /** 发送文件：支持 gzip 预压缩缓存 + ETag/304 + 长缓存，本地加载快 2~3 倍 */
 async function sendFile(req, res, file, { cacheControl = "public, max-age=600", extra = {} } = {}) {
   try {
     const st = await fs.promises.stat(file);
     const etag = `W/"${st.size.toString(16)}-${Math.round(st.mtimeMs).toString(16)}"`;
     if (req.headers["if-none-match"] === etag) {
-      res.writeHead(304, { ETag: etag, "Cache-Control": cacheControl });
+      res.writeHead(304, { ...extra, ETag: etag, "Cache-Control": cacheControl, Vary: "Accept-Encoding" });
       return res.end();
     }
     let hit = gzCache.get(file);
@@ -63,10 +81,12 @@ async function sendFile(req, res, file, { cacheControl = "public, max-age=600", 
       gzCache.set(file, hit);
       if (gzCache.size > 64) gzCache.delete(gzCache.keys().next().value);
     }
-    const accept = String(req.headers["accept-encoding"] || "");
-    const useBr = hit.br && /br\b/.test(accept);
-    const useGz = !useBr && hit.gz && /gzip/.test(accept);
-    const body = useBr ? hit.br : useGz ? hit.gz : hit.raw;
+    const coding = chooseEncoding(req.headers["accept-encoding"], !!hit.gz);
+    if (!coding) {
+      res.writeHead(406, { ...extra, Vary: "Accept-Encoding" });
+      return res.end();
+    }
+    const body = coding === "br" ? hit.br : coding === "gzip" ? hit.gz : hit.raw;
     const headers = {
       "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
       "Content-Length": body.length,
@@ -76,12 +96,11 @@ async function sendFile(req, res, file, { cacheControl = "public, max-age=600", 
       Vary: "Accept-Encoding",
       ...extra,
     };
-    if (useBr) headers["Content-Encoding"] = "br";
-    else if (useGz) headers["Content-Encoding"] = "gzip";
+    if (coding !== "identity") headers["Content-Encoding"] = coding;
     res.writeHead(200, headers);
     res.end(body);
   } catch {
-    res.writeHead(404, baseHeaders);
+    res.writeHead(404, extra);
     res.end("not found");
   }
 }
@@ -116,6 +135,18 @@ async function readJson(name, dir) {
   } catch {
     return null;
   }
+}
+
+/** 沪深交易时段始终用北京时间（UTC+8），不继承服务所在机器的时区。 */
+export function refreshDue(mark, now = Date.now()) {
+  const age = now - Date.parse(mark?.at);
+  if (!Number.isFinite(age) || age < 0) return true;
+  const shanghai = new Date(now + 8 * 3600_000);
+  const weekday = shanghai.getUTCDay();
+  const minute = shanghai.getUTCHours() * 60 + shanghai.getUTCMinutes();
+  if (weekday >= 1 && weekday <= 5 && minute >= 555 && minute < 905) return age > 20 * 3600_000;
+  if (mark.lastTradeDate === shanghai.toISOString().slice(0, 10)) return age > 6 * 3600_000;
+  return age > 30 * 60_000;
 }
 
 export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true, log = console.log } = {}) {
@@ -163,11 +194,10 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
         child.on("error", (e) => resolve({ code: -1, last: String(e.message), out }));
       });
       if (r.code !== 0) throw new Error(r.last || `update 退出码 ${r.code}`);
-      // 子进程正常退出不代表真的更新过：被锁跳过时不会有 lastrun.json，
-      // 以前这里直接 readFileSync 会抛 ENOENT，把「跳过」显示成「失败」。
+      // 已有的标记可能是上一次成功的结果；优先识别本次子进程明确报告的跳过。
       const markFile = path.join(ROOT, "data", "lastrun.json");
-      if (!fs.existsSync(markFile)) {
-        const why = /已跳过[:：]\s*(.+)/.exec(r.out || "")?.[1]?.trim();
+      const why = /已跳过[:：]\s*(.+)/.exec(r.last)?.[1]?.trim();
+      if (why || !fs.existsSync(markFile)) {
         lastRefresh = { at: new Date().toISOString(), ms: Date.now() - t0, result: { skipped: why || "更新未产生结果" } };
         lastError = null;
         log(`[refresh] ${reason} → 跳过：${why || "更新未产生 lastrun.json"}`);
@@ -193,14 +223,7 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
     const mark = path.join(ROOT, "data", "lastrun.json");
     try {
       const j = JSON.parse(fs.readFileSync(mark, "utf8"));
-      const age = Date.now() - new Date(j.at).getTime();
-      const now = new Date();
-      const min = now.getHours() * 60 + now.getMinutes();
-      const isWorkday = now.getDay() >= 1 && now.getDay() <= 5;
-      const hhmm = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
-      if (isWorkday && min >= 9 * 60 + 15 && min < 15 * 60 + 5) return age > 20 * 3600 * 1000;
-      if (j.lastTradeDate === hhmm) return age > 6 * 3600 * 1000;
-      return age > 30 * 60 * 1000;
+      return refreshDue(j);
     } catch {
       return true;
     }
@@ -222,13 +245,22 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
   };
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-    const p = decodeURIComponent(url.pathname);
+    let url, p;
+    try {
+      url = new URL(req.url, "http://localhost");
+      p = decodeURIComponent(url.pathname);
+    } catch {
+      return json(res, 400, { error: "invalid URL" });
+    }
     try {
       if (p === "/api/status") {
         return json(res, 200, { ok: true, refreshing, lastRefresh, lastError, now: new Date().toISOString() });
       }
       if (p === "/api/refresh") {
+        if (req.method !== "GET" && req.method !== "POST") {
+          res.setHeader("Allow", "GET, POST");
+          return json(res, 405, { error: "method not allowed" });
+        }
         const r = await refresh(req.method === "POST" ? "手动" : "page");
         return json(res, 200, r);
       }
@@ -237,7 +269,7 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
         const name = p.slice("/api/legacy/".length);
         const LEGACY = path.join(DATA_DIR, "legacy");
         if (name.startsWith("charts/")) {
-          const b = await readData(`charts-${decodeURIComponent(name.slice(7))}`, LEGACY);
+          const b = await readData(`charts-${name.slice(7)}`, LEGACY);
           return b ? sendRaw(res, 200, b) : json(res, 404, { error: "no legacy chart", key: name });
         }
         const b = await readData(name, LEGACY);
@@ -278,11 +310,10 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
       }
       if (p === "/api/quote") {
         // 按需实时报价：深市走交易所官方接口（逐只）；沪市官方实时接口不对公网开放，回落最近收盘价
-        const codes = String(url.searchParams.get("codes") || "")
+        const codes = [...new Set(String(url.searchParams.get("codes") || "")
           .split(",")
           .map((x) => x.trim())
-          .filter((x) => /^\d{6}$/.test(x))
-          .slice(0, 40);
+          .filter((x) => /^\d{6}$/.test(x)))].slice(0, 40);
         if (!codes.length) return json(res, 400, { error: "codes 必填（最多 40 个 6 位代码）" });
         const out = {};
         const sz = codes.filter((c) => !/^[56]/.test(c));
@@ -291,15 +322,18 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
           sz.map(async (code) => {
             try {
               const r = await fetch(`http://www.szse.cn/api/market/ssjjhq/getTimeData?marketId=1&code=${code}`, {
+                signal: AbortSignal.timeout(8000),
                 headers: { "User-Agent": "Mozilla/5.0", Referer: "https://www.szse.cn/" },
               });
+              if (!r.ok) return;
               const j = await r.json();
               const d = j?.data;
-              if (!d || d.close == null) return;
+              const price = [d?.close, d?.now].map(Number).find((n) => Number.isFinite(n) && n > 0);
+              if (!price) return;
               out[code] = {
                 code,
                 name: d.name || "",
-                price: Number(d.close) || Number(d.now) || null,
+                price,
                 amount: d.amount != null ? Number(d.amount) : null,
                 at: j.datetime || null,
                 market: "SZ",
@@ -311,10 +345,11 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
         if (sh.length) {
           try {
             const meta = (await readJson("meta")) ?? null;
-            const last = meta?.lastTradeDate ?? null;
+            const last = meta?.lastTradeDate || new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
             const qdb = await getDb();
+            const recent = qdb.prepare("SELECT date, close, amount FROM quote WHERE code=? AND date<=? AND close>0 ORDER BY date DESC LIMIT 1");
             for (const code of sh) {
-              const q = last ? qdb.prepare("SELECT date, close, amount FROM quote WHERE code=? AND date=?").get(code, last) : null;
+              const q = recent.get(code, last);
               if (!q) continue;
               out[code] = { code, price: q.close ?? null, amount: q.amount ?? null, at: q.date, market: "SH", realtime: false };
             }
@@ -323,16 +358,16 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
         return json(res, 200, { at: new Date().toISOString(), quotes: out });
       }
       if (p.startsWith("/api/sub/")) {
-        const name = decodeURIComponent(p.slice("/api/sub/".length));
+        const name = p.slice("/api/sub/".length);
         const subs = (await readJson("subs")) ?? (await payloadsFallback()).subs;
-        return subs && subs[name] ? json(res, 200, { name, ...subs[name] }) : json(res, 404, { error: "no such sub", name });
+        return subs && Object.hasOwn(subs, name) ? json(res, 200, { name, ...subs[name] }) : json(res, 404, { error: "no such sub", name });
       }
       if (p.startsWith("/api/charts/")) {
-        const key = decodeURIComponent(p.slice("/api/charts/".length));
+        const key = p.slice("/api/charts/".length);
         const b = await readData(`charts-${key}`);
         if (b) return sendRaw(res, 200, b);
         const charts = (await payloadsFallback()).charts;
-        if (!charts[key]) return json(res, 404, { error: "no such category", key, available: Object.keys(charts) });
+        if (!Object.hasOwn(charts, key)) return json(res, 404, { error: "no such category", key, available: Object.keys(charts) });
         return json(res, 200, charts[key]);
       }
       if (p.startsWith("/api/")) return json(res, 404, { error: "unknown endpoint", path: p });
@@ -365,15 +400,20 @@ export function createApp({ port = 5188, host = "127.0.0.1", autoRefresh = true,
     }
   });
 
+  server.on("close", () => {
+    db?.close();
+    db = null;
+  });
+
   server.on("listening", () => {
-    log(`ETF 资金流向（本地版）→ http://localhost:${port}`);
+    log(`ETF 资金流向（本地版）→ http://localhost:${server.address().port}`);
     if (isStale()) refresh("启动");
   });
 
   return {
     server,
     listen: () => server.listen(port, host),
-    close: () => server.close(),
+    close: (callback) => server.close(callback),
     refresh,
     get payloads() {
       return payloadsFallback();

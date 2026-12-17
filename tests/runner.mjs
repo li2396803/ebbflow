@@ -16,6 +16,9 @@ import "./cases/invariants.mjs";
 import "./cases/metrics.mjs";
 import "./cases/platform.mjs";
 import "./cases/exchange.mjs";
+import "./cases/frontend.mjs";
+import "./cases/server.mjs";
+import "./cases/ingestion.mjs";
 
 export * from "./framework.mjs";
 

@@ -1,7 +1,7 @@
-# 手动把站点发布到 GitHub Pages
+# 手动部署站点；master 上的版本号升级在构建通过后创建 GitHub Release。
 #
 # 日常发布不需要这个工作流：update.yml 每天构建完会直接部署（needs: update → deploy）。
-# 这里用于「改了前端 / 想立刻重发一次」的场景：Actions → Deploy site to GitHub Pages → Run workflow。
+# 手动部署不会创建 Release：Actions → Deploy site to GitHub Pages → Run workflow。
 #
 # 站点地址：https://li2396803.github.io/ebbflow/
 # 前提：Settings → Pages → Source = GitHub Actions（仓库已配置）
@@ -9,6 +9,9 @@ name: Deploy site to GitHub Pages
 
 on:
   workflow_dispatch:
+  push:
+    branches: [master]
+    paths: [package.json]
 
 permissions:
   contents: read
@@ -17,11 +20,13 @@ permissions:
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    outputs:
+      deployable: ${{ steps.deployable.outputs.ok }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +37,9 @@ jobs:
       - name: 确认 node:sqlite 可用
         run: node -e "require('node:sqlite'); console.log('node:sqlite OK', process.version)"
 
+      - name: 安装依赖
+        run: npm ci --no-audit --no-fund
+
       # 有缓存就用完整库；没有缓存时 npm run build 会用仓库里的 data/series.json 冷启动出图
       - name: 恢复 SQLite 缓存（尽力而为）
         uses: actions/cache/restore@v4
@@ -41,26 +49,61 @@ jobs:
           restore-keys: |
             etf-db-v3-
 
+      - name: 检查恢复的数据库
+        run: |
+          if [ -f data/etf.db ] && ! node scripts/check-db.mjs data/etf.db; then
+            echo "::warning::数据库缓存无效；仅构建离线快照，不部署"
+            rm -f data/etf.db data/etf.db-wal data/etf.db-shm
+          fi
+
+      - name: 版本发布前运行回归测试
+        if: github.event_name == 'push'
+        run: |
+          npm run lint
+          npm run typecheck
+          npm test
+
       - name: 构建站点
-        env:
-          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
         run: npm run build
 
       - name: 检查产物
         run: |
           test -f site/index.html || (echo "::error::缺少 site/index.html"; exit 1)
           test -f site/data/meta.json || (echo "::error::缺少 site/data/meta.json"; exit 1)
-          grep -q "__SIGNATURE__" site/index.html && (echo "::error::签名占位符未替换"; exit 1) || true
+          if grep -q "__SIGNATURE__" site/index.html; then
+            echo "::error::签名占位符未替换"
+            exit 1
+          fi
           echo "站点文件数：$(find site -type f | wc -l)"
 
+      - name: 核对部署数据是否有双口径且没有回退到旧交易日
+        id: deployable
+        run: |
+          if node -e '
+            const meta = require("./site/data/meta.json");
+            const snapshot = require("./data/series.json");
+            if (meta.taxonomy !== "v2" || !meta.lastTradeDate || meta.lastTradeDate < snapshot.dates.at(-1)) process.exit(1);
+            '; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::未拿到与仓库快照同样新的双口径数据；保留现有线上版本"
+          fi
+
       - uses: actions/configure-pages@v5
+        if: steps.deployable.outputs.ok == 'true'
 
       - uses: actions/upload-pages-artifact@v3
+        if: steps.deployable.outputs.ok == 'true'
         with:
           path: site
 
   deploy:
     needs: build
+    if: needs.build.outputs.deployable == 'true'
+    concurrency:
+      group: ebbflow-pages-deploy
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     environment:
       name: github-pages
@@ -68,3 +111,58 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+
+  release:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: 发布有更新日志的新版本
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          previous=$(git show "$PREVIOUS_SHA:package.json" | node -p 'JSON.parse(require("node:fs").readFileSync(0)).version')
+          if [ "$version" = "$previous" ]; then
+            echo "版本号未变：仅部署站点，不创建 Release。"
+            exit 0
+          fi
+          node --input-type=module -e '
+            const [before, after] = process.argv.slice(1);
+            const parse = (v) => {
+              if (!/^\d+\.\d+\.\d+$/.test(v)) throw Error("不支持的正式版本号: " + v);
+              return v.split(".").map(Number);
+            };
+            const old = parse(before), next = parse(after);
+            const i = next.findIndex((n, i) => n !== old[i]);
+            if (i < 0 || next[i] < old[i]) throw Error("版本号必须递增");
+          ' "$previous" "$version"
+          tag="v$version"
+          notes="$RUNNER_TEMP/release-notes.md"
+          awk -v title="$tag" '
+            /^## / { if (found) exit; if ($2 == title) found=1 }
+            found { print }
+          ' CHANGELOG.md > "$notes"
+          test -s "$notes" || { echo "::error::CHANGELOG.md 缺少 $tag"; exit 1; }
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA" || {
+              echo "::error::$tag 已指向其他提交，禁止覆盖"
+              exit 1
+            }
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag 已发布"
+            exit 0
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ebbflow $tag" --notes-file "$notes"

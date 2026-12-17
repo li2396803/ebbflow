@@ -1,5 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { openDb, putShares, markDaySource } from "../../lib/db.mjs";
 import { test, assert, assertEq, assertClose } from "../framework.mjs";
-import { classifyPair, relDiff, compareCodes, compareSubs, subCommon } from "../../scripts/reconcile.mjs";
+import { classifyPair, relDiff, compareCodes, compareSubs, subCommon, reconcile } from "../../scripts/reconcile.mjs";
 import { subCodes } from "../helpers.mjs";
 import { loadUniverse } from "../../lib/universe.mjs";
 
@@ -80,4 +84,38 @@ test("交叉校验：分档、逐 code 比对与小类公共成分比对（偏�
   const r2 = onlyEx.find((r) => r.sub === bondSub);
   assertEq(r2.status, "single-source", "单源应标记 single-source");
   assertEq(r2.inconsistent, false, "单源不应判不一致");
+});
+
+test("交叉校验：没有公共份额时不可判为通过，有公共份额时仍能通过", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ebbflow-reconcile-"));
+  const dbFile = path.join(dir, "test.db");
+  const date = "2026-11-19";
+  const [sseCode, tsOnlyCode] = subCodes("A股大盘").slice(0, 2);
+  try {
+    const db = openDb(dbFile);
+    try {
+      putShares(db, date, {
+        [sseCode]: { wan: 100, src: "sse" },
+        [tsOnlyCode]: { wan: 200, src: "ts" },
+      });
+      markDaySource(db, date, "sse");
+    } finally {
+      db.close();
+    }
+    const args = { date, quiet: true, write: false };
+    const failed = await reconcile(args, { dbFile, fetchShares: async () => { throw new Error("离线模拟"); } });
+    assertEq(failed.quality.summary.tsSource.db, 1, "应退回库内不重叠的 ts 记录");
+    assertEq(failed.quality.summary.compared.both, 0);
+    assertEq(failed.quality.summary.ok, null, "没有公共记录不能判为通过或存在分歧");
+    assertEq(failed.code, 2, "无可比数据");
+    const passed = await reconcile(args, { dbFile, fetchShares: async () => new Map([[sseCode, 100]]) });
+    assertEq(passed.quality.summary.compared.both, 1);
+    assertEq(passed.quality.summary.ok, true);
+    assertEq(passed.code, 0);
+    const mismatch = await reconcile(args, { dbFile, fetchShares: async () => new Map([[sseCode, 103]]) });
+    assertEq(mismatch.quality.summary.ok, false);
+    assertEq(mismatch.code, 1);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
