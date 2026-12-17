@@ -49,14 +49,27 @@ jobs:
           SKIP_VITE=1 node scripts/build.mjs
           node -e "const m=require('./site/data/meta.json'); if(!m.taxonomy) process.exit(1); console.log('meta ok:', m.taxonomy, m.counts.subs + ' 小类')"
 
-      # 入口判断回归：Windows 下 `file://${argv[1]}` 拼接会失效，这里确认 update 真被执行
-      - name: 入口判断（update 不应静默退出）
+      # 持有真实更新锁后启动 CLI：验证 Windows 入口确实执行，同时不联网或修改数据库。
+      - name: 入口判断（离线验证 update 不应静默退出）
         shell: bash
         run: |
-          set -o pipefail
-          node scripts/update.mjs --lookback 1 2>&1 | head -20 || true
-          echo "--- 检查锁与标记 ---"
-          ls -la data/.update.lock 2>/dev/null || echo "锁已释放（正常）"
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import { spawnSync } from "node:child_process";
+            import { acquireLock, releaseLock } from "./lib/lock.mjs";
+            const root = process.cwd();
+            assert.equal(acquireLock(root).ok, true);
+            try {
+              const result = spawnSync(process.execPath, ["scripts/update.mjs", "--lookback", "1"], {
+                encoding: "utf8", timeout: 15000,
+              });
+              if (result.error) throw result.error;
+              assert.equal(result.status, 0, result.stderr);
+              assert.match(result.stdout, /已跳过/);
+            } finally {
+              releaseLock(root);
+            }
+          '
 
   verify:
     name: 测试 + 离线构建 + 站点校验
