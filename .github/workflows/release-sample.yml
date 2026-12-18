@@ -2,7 +2,7 @@ name: SSE release observation
 on:
   push:
     branches: [master]
-    paths: [".github/workflows/release-sample.yml"]
+    paths: [".github/workflows/release-sample.yml", "ops/timing/runner.mjs"]
   schedule:
     # Two evenings only. Retire after the 2026-12-23 review.
     - cron: "3,13,23,33,43,53 10-15 21,22 12 *"
