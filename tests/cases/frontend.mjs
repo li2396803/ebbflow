@@ -141,3 +141,16 @@ test("大类图与卡片不将缺净值的小类当作零", async () => {
     assertEq(result.byName.get("正常").last, 7);
   } finally { state.calendar = before; }
 });
+
+test("汇总区分端点和区间内净值缺口，净申购不包含期初，也不受其他自选干扰", async () => {
+  const { pendingInRange } = await import("../../web/js/views.js");
+  const r = { from: "2026-12-15", to: "2026-12-17" };
+  const app = { subs: { 甲: { pendingNav: [r.from] }, 乙: { pendingNav: [r.to] },
+    丙: { pendingNav: ["2026-12-16"] }, 丁: {} } };
+  assertEq(pendingInRange(app, ["甲"], r).first, true);
+  assertEq(pendingInRange(app, ["甲", "丁"], r).flowDate, null);
+  assertEq(pendingInRange(app, ["乙"], r).last, true);
+  assertEq(pendingInRange(app, ["乙", "丙"], r).flowDate, "2026-12-16");
+  assertEq(pendingInRange(app, ["丙"], r).last, false);
+  assertEq(pendingInRange(app, ["丁"], r).last, false);
+});

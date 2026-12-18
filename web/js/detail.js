@@ -332,7 +332,7 @@ function renderDetail(app, name, s, entry) {
   if (!body) return;
 
   const rank = rankOf(app.stats, name, "pct");
-  const flow = s && Number.isFinite(+s.flow) ? (app.flowOf ? app.flowOf(name, s) : flowEstimate(s)) : null;
+  const flow = s?.flow != null && Number.isFinite(+s.flow) ? (app.flowOf ? app.flowOf(name, s) : flowEstimate(s)) : null;
   const nav = entry?.navCoverage;
   const rows = entry?.etfs || [];
   const totalScale = rows.reduce((acc, r) => acc + (r.scale || 0), 0) || s?.scale || 0;
@@ -457,7 +457,7 @@ function renderMissingDetail(app, name, s) {
   const body = document.getElementById("drawerBody");
   if (!body) return;
   const rank = s ? rankOf(app.stats, name, "pct") : null;
-  const flow = s && Number.isFinite(+s.flow) ? (app.flowOf ? app.flowOf(name, s) : flowEstimate(s)) : null;
+  const flow = s?.flow != null && Number.isFinite(+s.flow) ? (app.flowOf ? app.flowOf(name, s) : flowEstimate(s)) : null;
   body.innerHTML = `
     <section class="drawer-sec">
       <div class="drawer-sec-head">
