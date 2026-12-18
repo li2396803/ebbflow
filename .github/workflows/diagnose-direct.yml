@@ -9,10 +9,6 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 4
-    outputs:
-      stop: ${{ steps.measure.outputs.stop }}
-      szse: ${{ steps.measure.outputs.szse }}
-      sse: ${{ steps.measure.outputs.sse }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,61 +20,8 @@ jobs:
       - id: measure
         run: node scripts/diagnose-direct.mjs
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: exchange-direct-linux
-          path: probe/
-          retention-days: 7
-  windows:
-    needs: linux
-    if: needs.linux.outputs.stop == 'false' && (needs.linux.outputs.szse != 'true' || needs.linux.outputs.sse != 'true')
-    env:
-      PRIOR_SZ: ${{ needs.linux.outputs.szse }}
-      PRIOR_SH: ${{ needs.linux.outputs.sse }}
-    runs-on: windows-latest
-    timeout-minutes: 4
-    outputs:
-      stop: ${{ steps.measure.outputs.stop }}
-      szse: ${{ steps.measure.outputs.szse }}
-      sse: ${{ steps.measure.outputs.sse }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - id: measure
-        run: node scripts/diagnose-direct.mjs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: exchange-direct-windows
-          path: probe/
-          retention-days: 7
-  mac:
-    needs: windows
-    if: needs.windows.outputs.stop == 'false' && (needs.windows.outputs.szse != 'true' || needs.windows.outputs.sse != 'true')
-    env:
-      PRIOR_SZ: ${{ needs.windows.outputs.szse }}
-      PRIOR_SH: ${{ needs.windows.outputs.sse }}
-    runs-on: macos-latest
-    timeout-minutes: 4
-    outputs:
-      stop: ${{ steps.measure.outputs.stop }}
-      szse: ${{ steps.measure.outputs.szse }}
-      sse: ${{ steps.measure.outputs.sse }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - id: measure
-        run: node scripts/diagnose-direct.mjs
-      - uses: actions/upload-artifact@v4
-        with:
-          name: exchange-direct-mac
+          name: szse-full-https
           path: probe/
           retention-days: 7
