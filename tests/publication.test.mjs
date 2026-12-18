@@ -30,3 +30,20 @@ test("新旧口径和构建时间轴必须同步，冷启动残缺站禁止发�
     { meta: { ...f.meta, range: { to: day, days: 990 } } }])
     assert.throws(() => checkPublication({ ...f, ...patch }));
 });
+
+test("站点必须逐文件匹配，旧缓存或错误响应不能通过验收", async () => {
+  const { digest, verify } = await import("../scripts/verify-publication.mjs");
+  const encoded = Buffer.from('{"lastTradeDate":"2026-12-17"}');
+  const expected = digest(Array(7).fill(encoded));
+  const request = (url, opts) => {
+    assert.ok(url.startsWith("https://li2396803.github.io/ebbflow/"));
+    assert.equal(opts.redirect, "error");
+    assert.equal(opts.headers, undefined);
+    return new Response(encoded);
+  };
+  await verify(expected, request);
+  await assert.rejects(verify(expected, (url, opts) =>
+    url.includes("legacy/") ? new Response("old") : request(url, opts)), /不一致/);
+  await assert.rejects(verify(expected, () => new Response(null, { status: 503 })), /503/);
+  await assert.rejects(verify("", request), /摘要/);
+});

@@ -1,0 +1,64 @@
+name: Production data replay
+on:
+  pull_request:
+    paths: ["ops/refresh-request.json", "lib/market.mjs", ".github/workflows/publication-replay.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - uses: actions/cache/restore@v4
+        id: snapshot
+        with:
+          path: data/etf.db
+          key: etf-db-v3-replay-${{ github.run_id }}
+          restore-keys: |
+            etf-db-v3-
+      - name: Recompute in ephemeral storage without writing the production cache
+        if: steps.snapshot.outputs.cache-matched-key
+        run: |
+          node scripts/check-db.mjs data/etf.db
+          node --input-type=module - <<'JS'
+          import { openDb } from "./lib/db.mjs";
+          import { rebuild } from "./lib/pipeline.mjs";
+          const db = openDb();
+          rebuild(db);
+          db.close();
+          JS
+          SKIP_VITE=1 npm run build
+          node scripts/check-publication.mjs
+          node --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          for (const dir of ["", "legacy/"]) {
+            const load = f => JSON.parse(readFileSync("site/data/" + dir + f + ".json"));
+            const meta = load("meta"), tables = load("tables"), market = load("market");
+            if (tables.bottom.concat(tables.top).some(r => meta.pendingNav.includes(r.sub))) throw Error("ranked pending price");
+            const missing = market.total.scale.filter(v => v == null).length;
+            console.log("REPLAY", JSON.stringify({ scope: meta.taxonomy, date: meta.lastTradeDate, shares: meta.sourceCoverage?.shares,
+              pending: meta.pendingNav, bottom: tables.bottom.map(r => r.sub), countedDays: market.dates.length - missing,
+              missing, scaleAsOf: market.scaleAsOf, priced: market.navCoverage?.total, latest: market.total.scale.slice(-5) }));
+          }
+          JS
+      - name: Read public exchange availability for the current report
+        if: github.repository == 'li2396803/ebbflow'
+        run: |
+          node --network-family-autoselection-attempt-timeout=3500 --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          import { exchangesReady } from "./ops/watchdog/exchange.mjs";
+          const date = JSON.parse(readFileSync("data/series.json")).dates.at(-1);
+          const ready = await exchangesReady(date, Date.now());
+          console.log("EXCHANGE READINESS", date, ready);
+          if (!ready) console.log("::warning::Public early check did not confirm both publications, the regular schedule remains available.");
+          JS

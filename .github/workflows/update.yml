@@ -1,7 +1,7 @@
 # 每交易日自动更新数据：深交所快照 + 上交所近 N 日 + Tushare 当日 → 重算序列 → 重建 site/
 #
 # 触发：
-#   · schedule           工作日 UTC 15:17（北京时间 23:17）+ 周一至周六 UTC 02:17（北京时间 10:17）
+#   · schedule           工作日 UTC 15:17（北京时间 23:17）+ 周一至周六 UTC 01:07 有条件早班、02:17 常规补齐（北京 09:07、10:17）
 #   · workflow_dispatch  手动，可选 lookback（上交所回溯天数）
 #
 # 产物：site/ 静态站点，site/data/*.json 随 Pages 产物发布，不提交回仓库；
@@ -21,6 +21,7 @@ on:
     #   · 上交所：T+1 日 08:00 前后发布当日份额 → 上午 10:17 补全，保留发布缓冲
     #   · 深交所当晚可能只有暂定值，T+1 再用有数据日期的官方历史报表复核
     # 更新幂等，多跑只会覆盖同样的值，不会重复计数。
+    - cron: "7 1 * * 1-6"   # 未启用外部调度时，09:07 检查两市，最迟 10:07，条件不明即跳过
     - cron: "17 15 * * 1-5"  # 周一~周五 23:17（北京）：晚间预取，避开整点
     - cron: "17 2 * * 1-6"   # 周一~周六 10:17（北京）：源数据通常已齐，避开 GitHub Actions 整点拥堵
   workflow_dispatch:
@@ -50,14 +51,19 @@ concurrency:
 jobs:
   preflight:
     name: 检查补偿时段和运行状态
-    if: inputs.watchdog_slot || (github.event_name == 'schedule' && vars.EBBFLOW_WATCHDOG_ENABLED == 'true')
+    if: >-
+      inputs.watchdog_slot ||
+      (github.event_name == 'schedule' &&
+       (github.event.schedule == '7 1 * * 1-6' || github.event.schedule == '17 2 * * 1-6' ||
+        vars.EBBFLOW_WATCHDOG_ENABLED == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
       contents: read
       actions: read
     outputs:
-      run: ${{ steps.guard.outputs.run }}
+      run: ${{ steps.native_early.outputs.run || steps.guard.outputs.run }}
+      early_slot: ${{ steps.guard.outputs.early_slot }}
       key: ${{ steps.guard.outputs.key }}
       updated_at: ${{ steps.guard.outputs.updatedAt }}
       runs_today: ${{ steps.guard.outputs.runsToday }}
@@ -77,13 +83,35 @@ jobs:
           LOOKBACK: ${{ inputs.lookback }}
         run: node ops/watchdog/preflight.mjs
 
+      # 09:07 的首次判断只允许恢复已确认的精确缓存，不接受种子和前缀回退。
+      - id: early_restore
+        if: steps.guard.outputs.early_slot
+        uses: actions/cache/restore@v4
+        with:
+          path: data/etf.db
+          key: ${{ steps.guard.outputs.key }}
+      - id: native_early
+        if: steps.guard.outputs.early_slot
+        env:
+          ENABLED: ${{ vars.EBBFLOW_WATCHDOG_ENABLED }}
+          SCHEDULE: ${{ github.event.schedule }}
+          WATCHDOG_SLOT: ${{ steps.guard.outputs.early_slot }}
+          MATCHED_CACHE: ${{ steps.early_restore.outputs.cache-matched-key }}
+          EXPECTED_CACHE: ${{ steps.guard.outputs.key }}
+          EXPECTED_UPDATED: ${{ steps.guard.outputs.updatedAt }}
+          RUNS_TODAY: ${{ steps.guard.outputs.runsToday }}
+        run: node --network-family-autoselection-attempt-timeout=3500 ops/watchdog/preflight.mjs early
+
   update:
+    outputs:
+      digest: ${{ steps.fingerprint.outputs.digest }}
     needs: preflight
     if: >-
       (!cancelled()) &&
-      (needs.preflight.result == 'skipped' ||
-       (needs.preflight.result == 'success' && needs.preflight.outputs.run == 'true') ||
-       (github.event_name == 'schedule' && needs.preflight.result == 'failure'))
+      ((needs.preflight.result == 'success' && needs.preflight.outputs.run == 'true') ||
+       (github.event.schedule != '7 1 * * 1-6' &&
+        (needs.preflight.result == 'skipped' ||
+         (github.event_name == 'schedule' && needs.preflight.result == 'failure'))))
     name: 抓数 → 重算 → 构站 → 提交
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -149,7 +177,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          WATCHDOG_SLOT: ${{ inputs.watchdog_slot }}
+          WATCHDOG_SLOT: ${{ inputs.watchdog_slot || needs.preflight.outputs.early_slot }}
         run: |
           set -euo pipefail
           if [ -f data/etf.db ] && node scripts/check-db.mjs data/etf.db; then
@@ -183,9 +211,9 @@ jobs:
           fi
 
       - name: 补偿仅使用已验证的热缓存和剩余预算
-        if: inputs.watchdog_slot
+        if: inputs.watchdog_slot || needs.preflight.outputs.early_slot
         env:
-          WATCHDOG_SLOT: ${{ inputs.watchdog_slot }}
+          WATCHDOG_SLOT: ${{ inputs.watchdog_slot || needs.preflight.outputs.early_slot }}
           MATCHED_CACHE: ${{ steps.db-restore.outputs.cache-matched-key }}
           EXPECTED_CACHE: ${{ needs.preflight.outputs.key }}
           EXPECTED_UPDATED: ${{ needs.preflight.outputs.updated_at }}
@@ -317,6 +345,11 @@ jobs:
       # 这里故意写显式文件名而不用 data/*.json：shell 会先把 data/*.json 展开成真实文件名
       # （其中包含被忽略的 data/lastrun.json），而 git add 一个被忽略的路径会以退出码 1 失败。
       # 用原生 git 提交；遇到并发推送时 rebase 重试，数据文件冲突一律以「本次 CI 生成的结果」为准
+      - name: 记录关键站点文件摘要
+        id: fingerprint
+        if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master'
+        run: node scripts/verify-publication.mjs prepare
+
       - name: 提交站点数据
         if: success() && github.ref == 'refs/heads/master'
         shell: bash
@@ -421,3 +454,13 @@ jobs:
       - name: 发布到 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+      - uses: actions/checkout@v4
+        if: github.repository == 'li2396803/ebbflow'
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: 回读线上首页、双口径数据及质量报告
+        if: github.repository == 'li2396803/ebbflow'
+        env:
+          PAGES_DIGEST: ${{ needs.update.outputs.digest }}
+        run: node scripts/verify-publication.mjs

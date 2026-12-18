@@ -6,9 +6,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { previous, trading } from "../ops/watchdog/calendar.mjs";
 import { slotFor } from "../ops/watchdog/policy.mjs";
-import { check, checkCache } from "../ops/watchdog/preflight.mjs";
+import { check, checkCache, confirmEarly } from "../ops/watchdog/preflight.mjs";
 import { Slots, tick } from "../ops/watchdog/worker.mjs";
-import { serve, exchange } from "../ops/watchdog/exchange.mjs";
+import { serve, exchange, exchangesReady } from "../ops/watchdog/exchange.mjs";
 import { createSzseRelay } from "../lib/szse-relay.mjs";
 import { fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
 
@@ -408,4 +408,155 @@ test("交易所拒绝或限流会暂停一小时，不能换文件或日期重�
     }
     assert.equal(calls.length, 1);
   }
+});
+
+const earlyEnv = { ...native, SCHEDULE: "7 1 * * 1-6", ENABLED: "", LOOKBACK: "" };
+const earlyRun = { ...instance, event: "schedule", display_title: "Data update · " + earlyEnv.SCHEDULE,
+  created_at: "2026-12-18T01:07:00Z", updated_at: "2026-12-18T01:07:00Z" };
+const earlyComplete = { ...earlyRun, id: 99, status: "completed", conclusion: "success", updated_at: "2026-12-18T01:12:00Z" };
+
+test("原生 09:07 仅返回热缓存候选，外部开关、错误时段及当前身份异常均不抓", async () => {
+  const current = fixture({ runs: [earlyRun, base] });
+  const result = await check(earlyEnv, earlyTime, current.request);
+  assert.equal(result.run, false);
+  assert.equal(result.early_slot, "2026-12-18:early");
+  assert.equal(result.runsToday, 0);
+  assert.equal(result.key, "etf-db-v3-50139980942");
+  for (const overrides of [{ ENABLED: "true" }, { GITHUB_RUN_ATTEMPT: "2" }, { GITHUB_RUN_ID: "101" },
+    { GITHUB_REPOSITORY: "fork/ebbflow" }, { GITHUB_REF: "refs/heads/test" }, { GH_TOKEN: "" }]) {
+    const skipped = await check({ ...earlyEnv, ...overrides }, earlyTime, current.request);
+    assert.equal(skipped.early_slot, undefined);
+    assert.equal(skipped.run, false);
+  }
+  for (const now of [earlyTime - 1, earlyTime + 3600001, Date.parse("2027-01-04T01:07Z")]) {
+    const skipped = await check(earlyEnv, now, current.request);
+    assert.equal(skipped.early_slot, undefined);
+    assert.equal(skipped.run, false);
+  }
+  for (const options of [
+    { date }, { date: "2026-12-15" }, { cache: { key: "old" } },
+    { runs: [earlyRun, earlyComplete, base] }, { runs: [earlyRun, { ...base, status: "waiting" }] },
+    { runs: [{ ...earlyRun, display_title: "Data update · 17 2 * * 1-6" }, base] },
+    { runs: [{ ...earlyRun, event: "workflow_dispatch" }, base] },
+    { runs: [{ ...earlyRun, created_at: "2026-12-18T00:00:00Z" }, base] },
+  ]) {
+    const f = fixture({ runs: [earlyRun, base], ...options });
+    const state = await check(earlyEnv, earlyTime + 1200000, f.request);
+    assert.equal(state.early_slot, undefined);
+    assert.equal(state.run, false);
+    assert.equal(f.sent.length, 0);
+  }
+  assert.equal((await check(earlyEnv, earlyTime, async () => { throw Error("network"); })).run, false);
+});
+
+test("原生早班先验缓存和预算，再向沪深发只读请求，拒绝和超时不重试", async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ebbflow-native-early-"));
+  const file = join(dir, "db"), db = new DatabaseSync(file);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true }); });
+  db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
+  const put = (key, value) => db.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").run(key, JSON.stringify(value));
+  const ctx = { ...earlyEnv, WATCHDOG_SLOT: "2026-12-18:early", RUNS_TODAY: "0",
+    EXPECTED_UPDATED: "2026-12-17T19:38:05.451Z", EXPECTED_CACHE: "etf-db-v3-42", MATCHED_CACHE: "etf-db-v3-42" };
+  const { upstream, calls } = upstreamFixture();
+  const confirm = overrides => confirmEarly({ ...ctx, ...overrides }, () => earlyTime, upstream, file);
+  assert.equal((await confirm()).run, false);
+  put("historyComplete", "2026-12-12T18:00:00Z");
+  put("updatedAt", ctx.EXPECTED_UPDATED);
+  for (const patch of [{ ENABLED: "true" }, { MATCHED_CACHE: "old" }, { EXPECTED_UPDATED: "" },
+    { RUNS_TODAY: "1" }, { WATCHDOG_SLOT: "2026-12-18:am" }]) assert.equal((await confirm(patch)).run, false);
+  put("ts:calls:2026-12-18", 1001);
+  assert.equal((await confirm()).run, false);
+  assert.equal(calls.length, 0);
+  put("ts:calls:2026-12-18", 1000);
+  assert.equal((await confirm()).run, true);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(c => c.opts.method === "GET" && !c.opts.headers.Authorization));
+  const blocked = upstreamFixture(({ sse }) => !sse && new Response(null, { status: 403 }));
+  assert.equal((await confirmEarly(ctx, () => earlyTime, blocked.upstream, file)).run, false);
+  assert.equal(blocked.calls.length, 2);
+  let time = earlyTime;
+  assert.equal((await confirmEarly(ctx, () => time, async (url, opts) => {
+    time = earlyTime + 3600001;
+    return upstream(url, opts);
+  }, file)).run, false);
+});
+
+test("10:17 对成功原生早班也核对日期、两地覆盖与校验，失败和缺证据照常更新", async () => {
+  const quality = { generatedAt: "2026-12-18T01:11:00Z", summary: { ok: true }, detail: {
+    days: [{ date, perSource: { sse: { codes: 746 }, szse: { codes: 784, validation: { status: "ok" } } } }],
+  } };
+  const options = { quality, runs: [earlyComplete], date, meta: { updatedAt: "2026-12-18T01:09:00Z" },
+    last: { at: "2026-12-18T01:11:30Z" } };
+  const shouldRun = async patch => (await check({ ...native, ENABLED: "" }, morning, fixture({ ...options, ...patch }).request)).run;
+  assert.equal(await shouldRun({}), false);
+  assert.equal(await shouldRun({ quality: null }), true);
+  assert.equal(await shouldRun({ date: "2026-12-16" }), true);
+  assert.equal(await shouldRun({ runs: [{ ...earlyComplete, conclusion: "failure" }] }), true);
+  assert.equal(await shouldRun({ runs: [{ ...earlyComplete, run_attempt: 2 }] }), true);
+  quality.detail.days[0].perSource.szse.codes = 0;
+  assert.equal(await shouldRun({}), true);
+  assert.equal((await check({ ...native, ENABLED: "" }, morning, async () => { throw Error("network"); })).run, true);
+});
+
+test("原生预检空跑不会阻止 09:27 外部补偿，也不会挤掉 23:47 的执行额度", async t => {
+  const { upstream } = upstreamFixture(), now = earlyTime + 1200000;
+  const f = fixture({ skipped: true, runs: [earlyComplete, base] });
+  const cfg = { ...enabled, EARLY_ENABLED: "true", SLOTS: registry(t, upstream) };
+  assert.equal(await tick(now, cfg, now, f.request), "dispatched");
+  const latest = { ...base, created_at: "2026-12-18T02:17:00Z", updated_at: "2026-12-18T02:23:00Z" };
+  const options = { skipped: true, date, runs: [latest, earlyComplete], meta: { updatedAt: "2026-12-18T02:19:00Z" },
+    last: { at: "2026-12-18T02:21:00Z" } };
+  assert.equal(await tick(evening, {}, evening, fixture(options).request), "would-dispatch");
+  assert.equal(await tick(evening, {}, evening, fixture({ ...options, skipped: false }).request), "insufficient-budget");
+});
+
+test("09:07 的预检失败或跳过不得回落到完整抓取，10:17 和 23:17 仍保留", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/update.yml", import.meta.url), "utf8");
+  const guard = workflow.slice(workflow.indexOf("\n  update:\n"), workflow.indexOf("    name: 抓数"));
+  assert.ok(guard.includes("github.event.schedule != '7 1 * * 1-6'"));
+  assert.ok(guard.includes("needs.preflight.result == 'failure'"));
+  assert.ok(workflow.includes('cron: "7 1 * * 1-6"'));
+  assert.ok(workflow.includes("steps.native_early.outputs.run || steps.guard.outputs.run"));
+  assert.ok(workflow.includes("inputs.watchdog_slot || needs.preflight.outputs.early_slot"));
+  assert.ok(workflow.indexOf("ops/watchdog/preflight.mjs early") < workflow.indexOf("\n  update:\n"));
+});
+
+test("原生早班只在深市 JSON 连接重置且无响应时共享原预算重试一次", async () => {
+  for (const persistent of [false, true]) {
+    let attempts = 0;
+    const { calls, upstream } = upstreamFixture(({ sse, binary }) => {
+      if (!sse && !binary && (++attempts === 1 || persistent)) {
+        throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } });
+      }
+    });
+    assert.equal(await exchangesReady(date, earlyTime, upstream), !persistent);
+    assert.equal(attempts, 2);
+    assert.equal(calls.length, persistent ? 3 : 4);
+    assert.equal(calls[1].url, calls[2].url);
+    assert.equal(calls[1].opts.signal, calls[2].opts.signal);
+  }
+});
+
+test("重定向、HTTP 错误、正文不完整、超时及其他端点重置均禁止重试，CF 也不重试", async t => {
+  const reset = () => Object.assign(new Error("reset"), { code: "ECONNRESET" });
+  for (const response of [
+    ...[301, 401, 403, 429, 500].map(status => () => new Response(null, { status })),
+    () => new Response("{}"),
+    () => new Response(new ReadableStream({ start(c) { c.error(reset()); } })),
+    () => { throw Object.assign(reset(), { status: 429 }); },
+    () => { throw Object.assign(new Error("timeout"), { cause: { code: "ETIMEDOUT" } }); },
+  ]) {
+    const { calls, upstream } = upstreamFixture(({ sse, binary }) => !sse && !binary && response());
+    assert.equal(await exchangesReady(date, earlyTime, upstream), false);
+    assert.equal(calls.length, 2);
+  }
+  for (const field of ["sse", "binary"]) {
+    const { calls, upstream } = upstreamFixture(args => { if (args[field]) throw reset(); });
+    assert.equal(await exchangesReady(date, earlyTime, upstream), false);
+    assert.equal(calls.length, field === "sse" ? 1 : 3);
+  }
+  const { calls, upstream } = upstreamFixture(() => { throw reset(); });
+  const stub = registry(t, upstream).get("ebbflow");
+  assert.equal((await stub.fetch("https://slots.internal" + path + "metadata.json")).status, 502);
+  assert.equal(calls.length, 1);
 });

@@ -1409,8 +1409,8 @@ export function renderMarket(p) {
     symbol: "circle",
     symbolSize: 4,
     smooth: 0.15,
-    sampling: "lttb",
-    connectNulls: true,
+    sampling: data.includes(null) ? "none" : "lttb",
+    connectNulls: false,
     lineStyle: { width: extra.width || 1.8, color, type: extra.dash ? [4, 3] : "solid" },
     itemStyle: { color },
     emphasis: { focus: "series" },
@@ -1454,14 +1454,14 @@ export function renderMarket(p) {
         backgroundColor: "transparent",
         axisPointer: { type: "line", lineStyle: { color: t.gridStrong, type: [4, 4] } },
         formatter: (params) => {
-          const rows = (Array.isArray(params) ? params : []).filter((x) => x.value != null);
+          const rows = Array.isArray(params) ? params : [];
           const d = rows[0]?.axisValue || "";
           return `<div class="ec-tip"><div class="ec-tip-head"><span class="ec-tip-date">${esc(d)}</span><span class="ec-tip-sum">${esc(unit)}</span></div><div class="ec-tip-body">${rows
             .map(
               (r) =>
                 `<div class="ec-tip-row"><span class="ec-tip-swatch" style="--c:${r.color}"></span><span class="ec-tip-name">${esc(
                   r.seriesName
-                )}</span><span class="ec-tip-val">${esc(cnum(r.value, 1))}</span><span class="ec-tip-pct"></span></div>`
+                )}</span><span class="ec-tip-val">${Number.isFinite(r.value) ? esc(cnum(r.value, 1)) : "待补齐"}</span><span class="ec-tip-pct"></span></div>`
             )
             .join("")}</div></div>`;
         },

@@ -2,6 +2,8 @@
 import { trading, previous, validDate } from "./calendar.mjs";
 
 export const repo = "li2396803/ebbflow";
+export const nativeEarly = "7 1 * * 1-6";
+const isNativeEarly = run => run.event === "schedule" && run.display_title === "Data update · " + nativeEarly;
 const api = "https://api.github.com/repos/" + repo + "/actions/";
 const workflow = api + "workflows/update.yml/";
 const pages = "https://li2396803.github.io/ebbflow/data/";
@@ -82,32 +84,38 @@ async function publication(now, run, token, request) {
   return m;
 }
 
-export async function inspect(slot, now, token, request = fetch, ownId = null) {
+export async function inspect(slot, now, token, request = fetch, ownId = null, scheduledEarly = false) {
   if (!inWindow(slot, now)) throw Error("expired-slot");
   const all = await history(now, token, request);
   if (ownId && !all.some(r => String(r.id) === ownId && r.head_branch === "master" &&
-      r.event === "workflow_dispatch" && r.status === "in_progress")) throw Error("unknown-current-run");
+      r.status === "in_progress" && r.run_attempt === 1 &&
+      (scheduledEarly ? slot.early && isNativeEarly(r) && inWindow(slot, r.created) :
+        r.event === "workflow_dispatch"))) throw Error("unknown-current-run");
   const others = all.filter(r => String(r.id) !== ownId);
   if (others.some(r => r.status !== "completed")) return { reason: "active-run" };
   const runs = others.filter(r => r.head_branch === "master");
   let latest = runs[0];
   if (!latest || latest.conclusion !== "success") return { reason: "no-successful-baseline" };
+  // 迟到的原生 cron 可能只执行 preflight，工作流显示 success 但没有新构建或缓存。
+  // 必须由 jobs 确认主任务确实 skipped，不能仅因 Pages 仍旧就猜测它被跳过。
+  const outcome = async run => {
+    const jobs = await read(api + "runs/" + run.id + "/jobs?per_page=100", token, request);
+    return jobs.jobs?.find(j => j.name === "抓数 → 重算 → 构站 → 提交")?.conclusion;
+  };
+  const executed = [...runs];
+  for (let i = 0; i < 3; i++) {
+    const update = await outcome(latest);
+    if (update === "success") break;
+    if (update !== "skipped") return { reason: "unknown-job" };
+    executed.shift();
+    latest = executed[0];
+    if (!latest || latest.conclusion !== "success" || i === 2) return { reason: "missing-execution" };
+  }
+  // 09:07 原生早班可能因已启用外部检查而跳过，不能据它阻止同日外部探测。
   if (latest.updated >= slot.start - (slot.early ? 60 : 30) * minute) return { reason: "ran-recently" };
   const today = runs.filter(r => day(r.updated) === day(now));
   if (today.some(r => r.conclusion !== "success" || r.run_attempt !== 1 || day(r.created) !== day(now))) {
     return { reason: "uncertain-budget" };
-  }
-  // 迟到的原生 cron 可能只执行 preflight，工作流显示 success 但没有新构建或缓存。
-  // 必须由 jobs 确认主任务确实 skipped，不能仅因 Pages 仍旧就猜测它被跳过。
-  const executed = [...runs];
-  for (let i = 0; i < 3; i++) {
-    const jobs = await read(api + "runs/" + latest.id + "/jobs?per_page=100", token, request);
-    const update = jobs.jobs?.find(j => j.name === "抓数 → 重算 → 构站 → 提交");
-    if (update?.conclusion === "success") break;
-    if (update?.conclusion !== "skipped") return { reason: "unknown-job" };
-    executed.shift();
-    latest = executed[0];
-    if (!latest || latest.conclusion !== "success" || i === 2) return { reason: "missing-execution" };
   }
   const m = await publication(now, latest, token, request);
   if (m.lastTradeDate >= slot.target) return { reason: "target-published" };
@@ -125,7 +133,11 @@ export async function inspect(slot, now, token, request = fetch, ownId = null) {
       list.some(r => String(r.id) !== ownId);
   }));
   if (busy.some(Boolean)) return { reason: "active-run" };
-  return { reason: "eligible", key, updatedAt: m.updatedAt, runsToday: executed.filter(r => day(r.updated) === day(now)).length };
+  const counted = executed.filter(r => day(r.updated) === day(now));
+  // 如果正常早班已执行，前面的空 09:07 不应挤占晚间补偿预算。仅凭 jobs 证据扣除。
+  const skippedEarly = counted.find(r => r.id !== latest.id && isNativeEarly(r));
+  const discount = skippedEarly && await outcome(skippedEarly) === "skipped" ? 1 : 0;
+  return { reason: "eligible", key, updatedAt: m.updatedAt, runsToday: counted.length - discount };
 }
 
 export async function dispatch(slot, token, request = fetch) {
@@ -139,11 +151,13 @@ export async function dispatch(slot, token, request = fetch) {
 
 // 原生 cron 不能因为状态不明而停跑。只有同一时段已成功补偿、实际部署匹配时才跳过。
 // 上午仍缺目标交易日则正常补抓；晚间只要求预取完成。
-export async function coveredByWatchdog(slot, now, token, request = fetch) {
+export async function coveredByWatchdog(slot, now, token, request = fetch, external = true) {
   const runs = await history(now, token, request);
   const early = slot.am ? slotFor(slot.start, "early") : null;
-  const matches = (r, s) => s && r.display_title === "Data update · watchdog " + s.key && inWindow(s, r.created);
-  const run = runs.find(r => r.head_branch === "master" && r.event === "workflow_dispatch" &&
+  const matches = (r, s) => s && inWindow(s, r.created) && (
+    (external && r.event === "workflow_dispatch" && r.display_title === "Data update · watchdog " + s.key) ||
+    (s.early && isNativeEarly(r)));
+  const run = runs.find(r => r.head_branch === "master" && r.run_attempt === 1 &&
     r.status === "completed" && r.conclusion === "success" && (matches(r, slot) || matches(r, early)));
   if (!run) return false;
   const m = await publication(now, run, token, request);

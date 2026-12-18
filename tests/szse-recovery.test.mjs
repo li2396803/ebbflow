@@ -307,3 +307,20 @@ test("quality separates live SZSE overlap, one-sided coverage and availability f
     completeDays: 1, comparableDays: 2, both: 3, identical: 3, gt1: 0, onlyExchange: 1, onlyTs: 1,
   });
 });
+
+test("metadata reflects actual latest-day sources and never labels an empty cache as official", withDb(async db => {
+  const { buildMeta } = await import("../lib/payloads.mjs");
+  const date = dates[0];
+  const meta = () => buildMeta(db, { dates: [date] });
+  assert.deepEqual(meta().sources, []);
+  assert.equal(meta().sourceCoverage, null);
+  putShares(db, date, { "510300": { wan: 200, src: "sse" } });
+  assert.deepEqual(meta().sources, ["上交所"]);
+  writeVerifiedSzseFeed(db, date, feed(date), { wallNow: () => Date.parse("2026-12-18T05:00:00Z") });
+  db.prepare("INSERT INTO nav(code,date,nav) VALUES (?,?,?)").run("510300", date, 1.5);
+  assert.deepEqual(meta().sources, ["上交所", "深交所", "Tushare"]);
+  assert.deepEqual(meta().sourceCoverage, {
+    date, shares: { sse: 1, szse: 105, ts: 0 }, navRows: 1, szseVerifiedAt: feed(date).fetchedAt,
+  });
+  assert.deepEqual(buildMeta(db, { dates: [date, dates[1]] }).sources, []);
+}));

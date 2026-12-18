@@ -28,6 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       deployable: ${{ steps.deployable.outputs.ok }}
+      digest: ${{ steps.fingerprint.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
 
@@ -87,6 +88,11 @@ jobs:
             echo "::warning::未拿到与仓库快照同样新的双口径数据；保留现有线上版本"
           fi
 
+      - name: 记录关键站点文件摘要
+        id: fingerprint
+        if: github.repository == 'li2396803/ebbflow' && steps.deployable.outputs.ok == 'true'
+        run: node scripts/verify-publication.mjs prepare
+
       - uses: actions/configure-pages@v5
         if: steps.deployable.outputs.ok == 'true'
 
@@ -108,6 +114,16 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+      - uses: actions/checkout@v4
+        if: github.repository == 'li2396803/ebbflow'
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: 回读线上首页、双口径数据及质量报告
+        if: github.repository == 'li2396803/ebbflow'
+        env:
+          PAGES_DIGEST: ${{ needs.build.outputs.digest }}
+        run: node scripts/verify-publication.mjs
 
   release:
     needs: build

@@ -135,29 +135,58 @@ export async function exchange(storage, path, now = Date.now(), request = fetch)
   sql.exec("INSERT INTO source_requests VALUES (?)", now);
   sql.exec("INSERT INTO source_cache VALUES (?,?,NULL)", path, now);
   await storage.sync();
+  const { status, body } = await download(kind, date, request);
+  if ([401, 403, 429].includes(status)) {
+    sql.exec("INSERT OR REPLACE INTO cooldown VALUES (?,?)", market, now + 60 * minute);
+  }
+  if (status !== 200) return empty(status);
+  sql.exec("UPDATE source_cache SET body=? WHERE path=? AND at=?", body, path, now);
+  return result(kind, now, body);
+}
+
+// GitHub 早班只在热缓存与预算已验证后执行，任一端点未就绪即停止。
+export async function exchangesReady(date, now, request = fetch) {
+  if (!allowed(date, now)) return false;
+  for (const kind of ["sse", "metadata.json", "report.xlsx"]) {
+    if ((await download(kind, date, request, kind === "metadata.json")).status !== 200) return false;
+  }
+  return true;
+}
+
+async function download(kind, date, request, retryReset = false) {
+  const market = kind === "sse" ? "sse" : "szse";
   const url = endpoint(kind, date);
   const binary = kind === "report.xlsx";
   const controller = new AbortController();
+  const deadline = Date.now() + 5000;
   const timer = setTimeout(() => controller.abort(), 5000);
   try {
-    const response = await request(url, {
+    const options = {
       method: "GET", redirect: "manual", signal: controller.signal, cache: "no-store",
       headers: { Accept: binary ? xlsx : "application/json", "User-Agent": ua,
         Referer: market === "sse" ? "https://www.sse.com.cn/market/funddata/volumn/etfvolumn/" :
           "https://www.szse.cn/market/fund/volume/etf/index.html" },
-    });
-    if ([401, 403, 429].includes(response.status)) {
-      sql.exec("INSERT OR REPLACE INTO cooldown VALUES (?,?)", market, now + 60 * minute);
-      return empty(response.status);
+    };
+    let response;
+    try {
+      response = await request(url, options);
+    } catch (error) {
+      // 只重试原生早班深市首页尚未获得 HTTP 响应的连接重置。共享同一个五秒截止时间。
+      if (!retryReset || error?.response || error?.status || error?.cause?.status ||
+          (error?.cause?.code ?? error?.code) !== "ECONNRESET" ||
+          controller.signal.aborted || Date.now() + 200 >= deadline) throw error;
+      await new Promise(resolve => setTimeout(resolve, 200));
+      if (controller.signal.aborted || Date.now() >= deadline) throw error;
+      response = await request(url, options);
     }
-    if (response.status !== 200 || response.redirected || (response.url && response.url !== url)) return empty(502);
-    if (binary && response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== xlsx) return empty(502);
+    if ([401, 403, 429].includes(response.status)) return { status: response.status };
+    if (response.status !== 200 || response.redirected || (response.url && response.url !== url)) return { status: 502 };
+    if (binary && response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== xlsx) return { status: 502 };
     const bytes = await bounded(response, binary ? 512 * 1024 : 256 * 1024);
-    if (!validPage(bytes, kind, date)) return empty(422);
+    if (!validPage(bytes, kind, date)) return { status: 422 };
     // 上交所只返回通过日期验证的标记，不转发原文。
     const body = market === "sse" ? new TextEncoder().encode('{"ready":true}').buffer : bytes.buffer;
-    sql.exec("UPDATE source_cache SET body=? WHERE path=? AND at=?", body, path, now);
-    return result(kind, now, body);
-  } catch { return empty(502); }
+    return { status: 200, body };
+  } catch { return { status: 502 }; }
   finally { clearTimeout(timer); controller.abort(); }
 }

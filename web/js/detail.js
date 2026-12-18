@@ -912,7 +912,20 @@ function renderQuality(q) {
   const rate = hasComparison ? ((s.agree ?? 0) / s.checked) * 100 : null;
   const status = !hasComparison ? "无可比对记录" : s.ok === true ? "未触发校验告警" : s.ok === false ? "存在分歧" : "校验结论不可用";
   const sourceDays = Array.isArray(q.detail?.days) ? q.detail.days : [];
-  const sz = q.detail?.summary?.szse;
+  const sz = s.szse ?? q.detail?.summary?.szse;
+  const singleRows = sourceDays.slice().reverse().flatMap(day => {
+    const single = [];
+    for (const [key, label] of [["onlyExchange", "仅交易所"], ["onlyTs", "仅 Tushare"]]) {
+      const codes = day.coverage?.[key];
+      if (!Array.isArray(codes) || !codes.length) continue;
+      const valid = codes.filter(code => /^\d{6}$/.test(String(code)));
+      if (valid.length) single.push(label + " " + valid.slice(0, 8).join("、") + (valid.length > 8 ? " 等" : ""));
+    }
+    return single.length ? [`<div>${esc(day.date)}　${esc(single.join("　"))}</div>`] : [];
+  });
+  const singles = singleRows.length
+    ? `<div class="notice" style="margin:0 0 var(--sp-3)"><div><b>单源记录</b> · 不计入一致率${singleRows.join("")}</div></div>`
+    : "";
   const szseCoverage = Number.isInteger(sz?.completeDays) && sourceDays.length
     ? `<span class="chip ${sz.completeDays === sourceDays.length ? "chip--line" : "chip--warn"}">深市双源完整 ${esc(sz.completeDays)}/${sourceDays.length} 天 · 共同记录 ${esc(cnum(sz.both, 0))} 条</span>`
     : "";
@@ -959,6 +972,7 @@ function renderQuality(q) {
         s.worstSub?.sub ? `本轮偏离最大的小类：${esc(s.worstSub.sub)}（${esc(s.worstSub.note || "")}）。` : ""
       }</span>
     </div>
+    ${singles}
     <div class="drawer-sec-head"><h3>逐日差异</h3><span class="t-2xs dim">生成于 ${esc((q.generatedAt || "").slice(0, 19).replace("T", " "))}</span></div>
     <div class="table-wrap" style="border:1px solid var(--line);border-radius:var(--r-md)">
       <table class="dt dt--dense" id="tblQuality" style="table-layout:fixed;width:100%">

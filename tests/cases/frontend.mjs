@@ -109,3 +109,35 @@ test("数据缓存：失效前的慢请求不能覆盖已加载的新响应", as
     clearCache();
   }
 });
+
+test("质量面板：逐日列出单源代码，独立于共同记录的一致率", async () => {
+  await withDrawer(async ({ body }, openQuality) => {
+    await openQuality({ quality: {
+      summary: { checked: 7534, agree: 7534, ok: true, onlyExchange: 3 },
+      detail: { days: [
+        { date: "2026-12-15", coverage: { onlyExchange: ["158060"] } },
+        { date: "2026-12-16", coverage: { onlyExchange: ["158091", "158110", "<img onerror=x>"] } },
+      ] },
+    } });
+    assertMatch(body.innerHTML, /2026-12-16\s+仅交易所 158091、158110/);
+    assertMatch(body.innerHTML, /2026-12-15\s+仅交易所 158060/);
+    assertMatch(body.innerHTML, /7,534 \/ 7,534 条完全一致/);
+    assert(!body.innerHTML.includes("onerror"));
+  });
+});
+
+test("大类图与卡片不将缺净值的小类当作零", async () => {
+  const { computeStats, state } = await import("../../web/js/state.js");
+  const before = state.calendar;
+  const dates = ["2026-12-15", "2026-12-16", "2026-12-17"];
+  try {
+    state.calendar = dates;
+    const sub = { 海外: { cat: "A", pendingNav: [dates[2]], coverage: [1, 1, 0.05] }, 正常: { cat: "A" } };
+    const chart = { dates, series: [{ name: "海外", scale: [100, 100, null] }, { name: "正常", scale: [5, 6, 7] }] };
+    const result = computeStats(sub, { fromIdx: 0, toIdx: 2, days: 3 }, () => chart);
+    assertEq(result.byCat.get("A").series.at(-1), null);
+    assertEq(result.byCat.get("A").pct, null);
+    assertEq(result.byCat.get("A").pendingNav, true);
+    assertEq(result.byName.get("正常").last, 7);
+  } finally { state.calendar = before; }
+});
