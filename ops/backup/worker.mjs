@@ -9,7 +9,7 @@ const hex = a => Array.from(new Uint8Array(a), b => b.toString(16).padStart(2,"0
 const check = (condition, message) => { if (!condition) throw Error(message); };
 
 async function get(path, request, size) {
-  const res = await request(base + path, {redirect:"error", signal:AbortSignal.timeout(15000)});
+  const res = await request(base + path, {redirect:"manual", signal:AbortSignal.timeout(15000)});
   const length = Number(res.headers.get("content-length"));
   if (res.status !== 200 || length > size || !res.body) {
     await res.body?.cancel();
