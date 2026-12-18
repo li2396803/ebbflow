@@ -83,7 +83,7 @@ function base64(bytes) {
   return btoa(raw);
 }
 
-async function sample(kind, target, io) {
+export async function sample(kind, target, io) {
   const { request, clock } = io;
   const start = iso(clock()), url = urlFor(kind, target);
   const isSite = kind === "gh" || kind === "cf", book = kind === "book";

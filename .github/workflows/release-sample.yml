@@ -1,0 +1,38 @@
+name: SSE release observation
+on:
+  push:
+    branches: [master]
+    paths: [".github/workflows/release-sample.yml"]
+  schedule:
+    # Two evenings only. Retire after the 2026-12-23 review.
+    - cron: "3,13,23,33,43,53 10-15 21,22 12 *"
+    - cron: "37 0,3,16 19-23 12 *"
+permissions:
+  contents: read
+concurrency:
+  group: sse-observation
+  cancel-in-progress: false
+jobs:
+  record:
+    if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            ops/timing
+            ops/watchdog
+            lib
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache@v4
+        with:
+          path: .sse-observation-state.json
+          key: sse-probe-202612-v1-${{ github.run_id }}
+          restore-keys: |
+            sse-probe-202612-v1-
+      - name: Observe the official daily report
+        run: node --network-family-autoselection-attempt-timeout=3500 ops/timing/runner.mjs

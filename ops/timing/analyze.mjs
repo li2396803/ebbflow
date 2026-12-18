@@ -6,7 +6,7 @@ import { verifyBooks } from "./verify-book.mjs";
 const values = readJsonFile(0);
 if (!Array.isArray(values)) throw Error("expected array");
 const books = values.filter(v => v && Object.hasOwn(v, "base64"));
-const observations = values.filter(v => v?.scheduled);
+const observations = values.filter(v => v?.scheduled || v?.mode === "github" || v?.mode === "manual");
 const verified = await verifyBooks(books);
 const returned = new Set(verified.map(v => v.target + "/" + v.at));
 const pending = observations.filter(v => v.attachment?.key && !returned.has(v.target + "/" + v.attachment.at));
