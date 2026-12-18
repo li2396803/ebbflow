@@ -8,21 +8,21 @@
    · data/archive/*：cache-first（历史快照不可变）
    · assets/*：cache-first（文件名带内容哈希）
    ========================================================================== */
-const BUILD = "0f3f978c3273";
+const BUILD = "cfd1a9e304d9";
 const PRECACHE = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
-  "assets/echarts-DcwGEUGR.js",
+  "assets/echarts-u7iJ8IFr.js",
   "assets/favicon-32-ZsoecZyu.png",
   "assets/favicon-DC2ug5o6.svg",
   "assets/icon-192.png",
   "assets/icon-512.png",
   "assets/icon-maskable-512.png",
-  "assets/index-kEBSm2cQ.js",
+  "assets/index-Bfokt52X.js",
   "assets/parse-worker-Cf78Uxl7.js",
   "assets/style-BhGeFOle.css",
-  "assets/vendor-echarts-CVJjolZE.js"
+  "assets/vendor-echarts-C7yKnvF3.js"
 ];
 
 const SHELL_CACHE = `ebbflow-shell-${BUILD}`;
