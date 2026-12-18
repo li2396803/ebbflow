@@ -100,6 +100,9 @@ jobs:
             npm install --no-audit --no-fund --package-lock=false
           fi
 
+      - name: 调度补偿离线回归
+        run: node --test tests/watchdog.test.mjs
+
       - name: 仓库自检
         run: node scripts/lint.mjs
 
