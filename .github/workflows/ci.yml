@@ -103,6 +103,11 @@ jobs:
       - name: 调度补偿离线回归
         run: node --test tests/watchdog.test.mjs tests/publication.test.mjs tests/qdii-nav.test.mjs tests/liquidation.test.mjs tests/closure.test.mjs tests/monitor.test.mjs
 
+      - name: 数据库恢复、公开站点归档和备份失败保护
+        run: |
+          node --test tests/checkpoint-cache.test.mjs ops/backup/test-worker.mjs
+          python3 ops/backup/test-site-archive.py
+
       - name: 仓库自检
         run: node scripts/lint.mjs
 
@@ -122,6 +127,7 @@ jobs:
         run: |
           node ops/pages/test-shell.mjs site
           node ops/pages/test-data.mjs site
+          node ops/pages/test-guard.mjs site
           node ops/pages/package-pages.mjs site
           node --check site/_worker.js
 
@@ -133,3 +139,40 @@ jobs:
             if (!m.lastTradeDate) throw new Error("lastTradeDate 为空");
             console.log("✓ lastTradeDate =", m.lastTradeDate);
             '
+
+  restore-check:
+    name: 在临时目录演练恢复并复核公开备份
+    if: github.event_name == 'pull_request' && github.repository == 'li2396803/ebbflow' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache/restore@v4
+        id: db
+        with:
+          path: data/etf.db
+          key: etf-db-v3-verify-${{ github.run_id }}
+          restore-keys: |
+            etf-db-v3-
+      - name: 缓存缺失时明确标注
+        if: "!steps.db.outputs.cache-matched-key"
+        run: echo "::warning::没有生产缓存，本轮仅使用 CI 的冷构建校验"
+      - name: 在独立副本演练恢复，不更新生产缓存
+        if: steps.db.outputs.cache-matched-key
+        run: |
+          node scripts/check-db.mjs data/etf.db
+          npm ci --ignore-scripts --no-audit --no-fund
+          SKIP_VITE=1 npm run build
+          node scripts/checkpoint-cache.mjs
+          node scripts/check-publication.mjs
+          node ops/pages/build-shell.mjs site
+          python3 ops/backup/site-archive.py build site
+          python3 ops/backup/site-archive.py verify site/ebbflow-public.zip
+          node ops/pages/test-guard.mjs site

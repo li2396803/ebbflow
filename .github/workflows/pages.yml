@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [package.json, "web/**", vite.config.mjs, ops/pages/build-shell.mjs]
+    paths: [package.json, "web/**", vite.config.mjs, "ops/pages/**", ops/backup/site-archive.py]
 
 permissions:
   contents: read
@@ -31,6 +31,8 @@ jobs:
       digest: ${{ steps.fingerprint.outputs.digest }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -93,9 +95,16 @@ jobs:
         if: github.repository == 'li2396803/ebbflow' && steps.deployable.outputs.ok == 'true'
         run: node scripts/verify-publication.mjs prepare
 
+      - name: 用生产缓存副本演练独立恢复
+        if: github.repository == 'li2396803/ebbflow' && steps.deployable.outputs.ok == 'true'
+        run: node scripts/checkpoint-cache.mjs
+
       - name: 生成 Cloudflare 页面资源校验清单
-        if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master'
-        run: node ops/pages/build-shell.mjs site
+        if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master' && steps.deployable.outputs.ok == 'true'
+        run: |
+          node ops/pages/build-shell.mjs site
+          python3 ops/backup/site-archive.py build site
+          python3 ops/backup/site-archive.py verify site/ebbflow-public.zip
 
       - uses: actions/configure-pages@v5
         if: steps.deployable.outputs.ok == 'true'
