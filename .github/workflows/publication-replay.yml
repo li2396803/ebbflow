@@ -51,8 +51,10 @@ jobs:
             const meta = load("meta"), tables = load("tables"), market = load("market");
             if (tables.bottom.concat(tables.top).some(r => meta.pendingNav.includes(r.sub))) throw Error("ranked pending price");
             const missing = market.total.scale.filter(v => v == null).length;
+            const dates = new Set(Object.values(load("subs")).flatMap(r => r.pendingNav ?? []));
+            console.log("PENDING NAV DAYS", dates.size, [...dates].sort().slice(-10).join(","));
             console.log("REPLAY", JSON.stringify({ scope: meta.taxonomy, date: meta.lastTradeDate, shares: meta.sourceCoverage?.shares,
-              pending: meta.pendingNav, bottom: tables.bottom.map(r => r.sub), countedDays: market.dates.length - missing,
+              pending: meta.pendingNav, qdii: meta.sourceCoverage?.missingQdii, bottom: tables.bottom.map(r => r.sub), countedDays: market.dates.length - missing,
               missing, scaleAsOf: market.scaleAsOf, priced: market.navCoverage?.total, latest: market.total.scale.slice(-5) }));
           }
           JS

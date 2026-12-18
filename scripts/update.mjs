@@ -13,6 +13,7 @@ import { rebuild, refreshFunds, exportSeriesJson, ingestExchangeRange, ingestTus
 import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
 import { readMarketDays } from "../lib/market.mjs";
+import { recoverQdii } from "../lib/qdii-nav.mjs";
 import { buildSite } from "../lib/build/site.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
@@ -147,7 +148,8 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
     ) LIMIT 1
   `);
   const priority = recent.filter((date, i) =>
-    (byDate.get(date) ?? 0) < shares.get(date) / 2 || (i < 3 && missing.get(date))
+    (byDate.get(date) ?? 0) < shares.get(date) / 2 || (i < 3 && missing.get(date)) ||
+      Object.keys(metaGet(db, "nav:qdii:" + date, {})).length > 0
   );
   // 只有旧库和首次入库日缺少真实计价统计时，才使用行数作保守补救。
   const old = history.filter(({ date, n }) =>
@@ -431,6 +433,14 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     if (!quiet && q.days) log(`行情：${q.days} 天 / ${q.rows} 行`);
   } catch (e) {
     warn.push("行情更新失败：" + String(e.message || e).slice(0, 60));
+  }
+  // 只复核前一交易日及近期仍缺净值的跨境 ETF。接口不可用时留空，沿用主流程。
+  if (process.env.QDII_NAV !== "0") {
+    try {
+      const extra = await recoverQdii(db);
+      if (!quiet) log("QDII NAV", JSON.stringify(extra));
+      if (extra.stopped) note.push("跨境净值补充源暂不可用，保留已核验净值");
+    } catch { note.push("跨境净值补充失败，稍后自动复查"); }
   }
   try {
     const evs = detectShareEvents(db);
