@@ -109,3 +109,48 @@ test("数据缓存：失效前的慢请求不能覆盖已加载的新响应", as
     clearCache();
   }
 });
+
+test("质量面板：逐日列出单源代码，独立于共同记录的一致率", async () => {
+  await withDrawer(async ({ body }, openQuality) => {
+    await openQuality({ quality: {
+      summary: { checked: 7534, agree: 7534, ok: true, onlyExchange: 3 },
+      detail: { days: [
+        { date: "2026-12-15", coverage: { onlyExchange: ["158060"] } },
+        { date: "2026-12-16", coverage: { onlyExchange: ["158091", "158110", "<img onerror=x>"] } },
+      ] },
+    } });
+    assertMatch(body.innerHTML, /2026-12-16\s+仅交易所 158091、158110/);
+    assertMatch(body.innerHTML, /2026-12-15\s+仅交易所 158060/);
+    assertMatch(body.innerHTML, /7,534 \/ 7,534 条完全一致/);
+    assert(!body.innerHTML.includes("onerror"));
+  });
+});
+
+test("大类图与卡片不将缺净值的小类当作零", async () => {
+  const { computeStats, state } = await import("../../web/js/state.js");
+  const before = state.calendar;
+  const dates = ["2026-12-15", "2026-12-16", "2026-12-17"];
+  try {
+    state.calendar = dates;
+    const sub = { 海外: { cat: "A", pendingNav: [dates[2]], coverage: [1, 1, 0.05] }, 正常: { cat: "A" } };
+    const chart = { dates, series: [{ name: "海外", scale: [100, 100, null] }, { name: "正常", scale: [5, 6, 7] }] };
+    const result = computeStats(sub, { fromIdx: 0, toIdx: 2, days: 3 }, () => chart);
+    assertEq(result.byCat.get("A").series.at(-1), null);
+    assertEq(result.byCat.get("A").pct, null);
+    assertEq(result.byCat.get("A").pendingNav, true);
+    assertEq(result.byName.get("正常").last, 7);
+  } finally { state.calendar = before; }
+});
+
+test("汇总区分端点和区间内净值缺口，净申购不包含期初，也不受其他自选干扰", async () => {
+  const { pendingInRange } = await import("../../web/js/views.js");
+  const r = { from: "2026-12-15", to: "2026-12-17" };
+  const app = { subs: { 甲: { pendingNav: [r.from] }, 乙: { pendingNav: [r.to] },
+    丙: { pendingNav: ["2026-12-16"] }, 丁: {} } };
+  assertEq(pendingInRange(app, ["甲"], r).first, true);
+  assertEq(pendingInRange(app, ["甲", "丁"], r).flowDate, null);
+  assertEq(pendingInRange(app, ["乙"], r).last, true);
+  assertEq(pendingInRange(app, ["乙", "丙"], r).flowDate, "2026-12-16");
+  assertEq(pendingInRange(app, ["丙"], r).last, false);
+  assertEq(pendingInRange(app, ["丁"], r).last, false);
+});

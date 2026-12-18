@@ -4,7 +4,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { test, assertEq, assertDeepEq } from "../framework.mjs";
-import { openDb, putShares, putNav, markDaySource, axisDiagnostics, navMap } from "../../lib/db.mjs";
+import { openDb, putShares, putNav, putQuotes, markDaySource, axisDiagnostics, navMap } from "../../lib/db.mjs";
 import { healRecentNav } from "../../scripts/update.mjs";
 import { backfillTushare } from "../../scripts/backfill.mjs";
 import { backfillNav } from "../../scripts/backfill-nav.mjs";
@@ -126,8 +126,10 @@ test("净值自愈：净值零行日即使未被份额快照选中也能修复�
     await run([["159919", 2]]);
     assertDeepEq(axisDiagnostics(db).dates, [date]);
     assertEq(navMap(db, date).get("510300"), 1);
+    await run([["510500", 1], ["159915", 2]]);
+    assertEq(navMap(db, date).size, 4);
     await run([]);
-    assertDeepEq(calls, [date, date, date], "不请求未发布交易日，补齐后不重复请求");
+    assertDeepEq(calls, [date, date, date, date], "不请求未发布交易日，补齐后不重复请求");
   } finally { db.close(); }
 });
 
@@ -137,15 +139,15 @@ test("净值自愈：近期倒序、历史仍按原顺序，重复日期与失�
   const codes = ["510300", "510500", "159919", "159915"];
   const days = ["2026-12-16", "2026-12-17", "2026-12-16"];
   try {
-    for (const date of days) {
+    const full = ["01", "02", "03", "04", "05", "08", "09", "10", "11", "12", "15"].map(d => "2026-06-" + d);
+    for (const date of [...days, ...full, "2026-01-04", "2026-01-05", "2026-01-06"]) {
       putShares(db, date, Object.fromEntries(codes.map(c => [c, 100])));
       markDaySource(db, date, "sse");
     }
     // 最近一天净值零行，前一天有部分净值。十一个完整历史日决定中位数。
-    for (const d of ["01", "02", "03", "04", "05", "08", "09", "10", "11", "12", "15"]) {
-      putNav(db, codes.map(c => [c, "2026-06-" + d, 1]));
-    }
-    putNav(db, ["2025-01-02", "2026-01-05", "2026-01-06", days[0]].map(d => [codes[0], d, 1]));
+    for (const d of full) putNav(db, codes.map(c => [c, d, 1]));
+    // 只有净值的旧日、带错误来源标记的周日都不能耗掉第三个名额。
+    putNav(db, ["2026-01-02", "2026-01-04", "2026-01-05", "2026-01-06", days[0]].map(d => [codes[0], d, 1]));
     const calls = [];
     const fetchNav = async d => {
       calls.push(d);
@@ -160,6 +162,48 @@ test("净值自愈：近期倒序、历史仍按原顺序，重复日期与失�
     assertDeepEq(r.written, [days[0], "2026-01-05"]);
     assertEq(navMap(db, "2026-01-06").size, 1);
     assertEq(axisDiagnostics(db).excluded.find(x => x.date === days[1]).reason, "nav_thin");
+  } finally { db.close(); }
+});
+
+test("净值自愈：总行数达标仍复核最近三日的延迟净值，跳过本轮已查的快照日", async () => {
+  const db = openDb(":memory:");
+  const now = Date.parse("2026-12-18T05:00:00Z");
+  const days = ["2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"];
+  try {
+    for (const d of days) {
+      putShares(db, d, { "510300": 100, "513050": 200 });
+      markDaySource(db, d, "sse");
+      putNav(db, [["510300", d, 1], ["160000", d, 2]]);
+    }
+    assertDeepEq(axisDiagnostics(db).dates, days);
+    const calls = [];
+    const run = () => healRecentNav(db, {
+      days, now, fetchedDate: days.at(-1), maxDays: 1,
+      fetchNav: async d => { calls.push(d); return new Map([["513050", 1.25]]); },
+    });
+    await run();
+    await run();
+    await run();
+    assertDeepEq(calls, ["2026-12-16", "2026-12-15"]);
+    assertEq(navMap(db, "2026-12-16").get("513050"), 1.25);
+    assertEq(navMap(db, "2026-12-14").has("513050"), false);
+  } finally { db.close(); }
+});
+
+test("净值自愈：单源日必须有足量份额和同日行情，未来日期不回补", async () => {
+  const db = openDb(":memory:");
+  const now = Date.parse("2026-12-18T05:00:00Z");
+  const days = ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-21"];
+  const entries = Object.fromEntries(Array.from({ length: 800 }, (_, i) => [String(510000 + i), 1]));
+  try {
+    for (const d of days) {
+      putShares(db, d, d === days[0] ? { "510000": 1 } : entries);
+      markDaySource(db, d, "ts");
+      if (d !== days[1]) putQuotes(db, [{ code: "510000", date: d, close: 1 }]);
+    }
+    const calls = [];
+    await healRecentNav(db, { days, now, fetchNav: async d => { calls.push(d); return new Map(); } });
+    assertDeepEq(calls, ["2026-12-17"]);
   } finally { db.close(); }
 });
 

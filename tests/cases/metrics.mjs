@@ -530,3 +530,33 @@ test("E3：subs 逐 ETF flow = 逐日净申购求和（不是 Δ份额 × 末日
     cleanup();
   }
 });
+
+test("迟报净值不能制造小类暴跌或只计部分成分的大类总额，到账后恢复", () => {
+  const { db, cleanup } = tmpDb("pending-nav");
+  try {
+    const dates = weekdays("2026-12-01", 10), day = dates.at(-1);
+    const codes = Array.from({ length: 12 }, (_, i) => String(510001 + i));
+    const universe = mkUniverse({ 海外测试: { codes: codes.slice(0, 2) }, 正常测试: { codes: codes.slice(2) } });
+    seedFunds(db, codes);
+    for (const d of dates) {
+      seedShareRows(db, d, codes.map((c, i) => [c, i ? 10000 : 990000, "sse"]));
+      seedNavRows(db, d, codes.slice(d === day ? 1 : 0).map(c => [c, 1]));
+      markDaySource(db, d, "sse");
+    }
+    db.prepare("INSERT INTO quote(code,date,close) VALUES (?,?,1)").run(codes[0], day);
+    recomputeAll(db, { dates, universe });
+    const p = buildAllPayloads(db, { universe });
+    assertEq(p.meta.pendingNav[0], "海外测试");
+    assertEq(p.subs["海外测试"].currentScale, null);
+    assertEq(p.charts["1_宽基市场"].series[0].scale.at(-1), null);
+    assertEq(p.tables.cats[0].now, null);
+    assert(!p.tables.bottom.some(r => r.sub === "海外测试"));
+    assertEq(p.tables.all.find(r => r.sub === "正常测试").last, 10);
+    seedNavRows(db, day, [[codes[0], 1]]);
+    recomputeAll(db, { dates, universe });
+    const fixed = buildAllPayloads(db, { universe });
+    assertEq(fixed.meta.pendingNav.length, 0);
+    assertEq(fixed.subs["海外测试"].currentScale, 100);
+    assertEq(fixed.tables.cats[0].now, 110);
+  } finally { cleanup(); }
+});

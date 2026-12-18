@@ -549,9 +549,14 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
   if (!subsPayload || r.fromIdx < 0) return out;
 
   const catAcc = new Map();
+  const pendingByCat = new Map();
 
   for (const [name, entry] of Object.entries(subsPayload)) {
     // v4：规模序列唯一来源 = charts-<cat>.json（subs 里只有 flowSeries/coverage）
+    if (entry?.pendingNav?.length) {
+      if (!pendingByCat.has(entry.cat)) pendingByCat.set(entry.cat, new Set());
+      for (const d of entry.pendingNav) pendingByCat.get(entry.cat).add(d);
+    }
     const chart = typeof chartOf === "function" ? chartOf(name) : null;
     const chartSeries = chart?.series?.find((x) => x.name === name) || null;
     const values = chartSeries?.scale;
@@ -623,7 +628,8 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
       firstIdx: firstIdxEff,
       lastIdx: lastIdxEff,
       scale: entry.scale ?? null,
-      flow: flowInRange(entry, r.fromIdx, r.toIdx, chartSeries?.flow),
+      flow: entry.pendingNav?.some(d => d > dates[r.fromIdx] && d <= dates[r.toIdx]) ? null :
+        flowInRange(entry, r.fromIdx, r.toIdx, chartSeries?.flow),
       coverage,
       lowStart,
       lowEnd,
@@ -644,7 +650,9 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
   }
 
   for (const [key, acc] of catAcc) {
-    const series = acc.series.map((v) => (Number.isFinite(v) ? v : 0));
+    const pending = pendingByCat.get(key);
+    const series = acc.series.map((v, i) => pending?.has(dates[r.fromIdx + i]) ? null : (Number.isFinite(v) ? v : 0));
+    const pendingNav = !!(pending?.has(dates[r.fromIdx]) || pending?.has(dates[r.toIdx]));
     let first = null;
     let last = null;
     for (const v of series) if (v) { first = v; break; }
@@ -655,11 +663,12 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
     const rec = {
       key,
       count: acc.count,
+      pendingNav,
       series,
-      first,
-      last,
-      delta,
-      pct: first ? (delta / Math.abs(first)) * 100 : null,
+      first: pending?.has(dates[r.fromIdx]) ? null : first,
+      last: pending?.has(dates[r.toIdx]) ? null : last,
+      delta: pendingNav ? null : delta,
+      pct: !pendingNav && first ? (delta / Math.abs(first)) * 100 : null,
       scale: null,
       flow: null,
     };
@@ -681,23 +690,16 @@ export function marketRangeStats(market, r = range()) {
   if (!market?.total?.scale || r.fromIdx < 0) return null;
   const slice = (arr) => (Array.isArray(arr) ? arr.slice(r.fromIdx, r.toIdx + 1) : []);
   const scale = slice(market.total.scale);
-  const pick = (arr) => {
-    const first = arr.find((v) => v != null && Number.isFinite(+v));
-    let last = null;
-    for (let i = arr.length - 1; i >= 0; i--) {
-      if (arr[i] != null && Number.isFinite(+arr[i])) {
-        last = +arr[i];
-        break;
-      }
-    }
-    if (first == null || last == null) return { first: null, last: null, delta: null, pct: null };
-    return { first: +first, last, delta: last - +first, pct: +first ? ((last - +first) / Math.abs(+first)) * 100 : null };
-  };
-  const sc = pick(scale);
+  // 缺失的端点不能被首尾最近的有效值替代，否则会悄悄缩短区间。
+  const first = Number.isFinite(scale[0]) ? scale[0] : null;
+  const end = scale[r.toIdx - r.fromIdx];
+  const last = Number.isFinite(end) ? end : null;
+  const delta = first != null && last != null ? last - first : null;
+  const pct = delta != null && first ? (delta / Math.abs(first)) * 100 : null;
   return {
-    scale: { ...sc, series: scale },
+    scale: { first, last, delta, pct, series: scale },
     sh: { scale: slice(market.sh?.scale) },
     sz: { scale: slice(market.sz?.scale) },
-    dates: state.calendar.slice(r.fromIdx, r.toIdx + 1),
+    dates: slice(market.dates || state.calendar),
   };
 }

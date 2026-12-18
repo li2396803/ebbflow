@@ -110,29 +110,42 @@ async function ensureHistory(db, warn, quiet, fetchSseDay) {
   return { sse, have };
 }
 
-// 净值表没有「零行」的分组。先从有份额的交易日找近期缺口，再按原顺序修复历史截断。
-export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDate, now = Date.now() }) {
+// 净值表既缺少「零行」日，也可能包含周末披露。候选日和历史基线都从有份额的交易日选。
+export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDate, now = Date.now(), fetchedDate = null }) {
   const result = { written: [], failed: [] };
   if (!Number.isSafeInteger(maxDays) || maxDays <= 0) return result;
-  const recent = [...new Set(days)].sort().reverse();
+  const today = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
   const cutoff = new Date(now - 400 * 86400000).toISOString().slice(0, 10);
-  const rows = db.prepare("SELECT date, COUNT(*) n FROM nav WHERE date >= ? GROUP BY date ORDER BY date")
-    .all(recent.at(-1) < cutoff ? recent.at(-1) : cutoff);
+  const from = days.reduce((a, b) => a < b ? a : b, cutoff);
+  // 与交易轴的来源判定一致。没有上交所快照时，须有全市场份额及同日行情。
+  const published = db.prepare(`
+    SELECT d.date, COUNT(*) n FROM dayinfo d JOIN share s ON s.date = d.date
+    WHERE d.date BETWEEN ? AND ? AND strftime('%w', d.date) BETWEEN '1' AND '5'
+      AND (d.has_sse = 1 OR d.has_ts = 1)
+    GROUP BY d.date
+    HAVING d.has_sse = 1 OR (d.has_ts = 1 AND COUNT(*) >= 800 AND d.date IN (SELECT date FROM quote))
+  `).all(from, today);
+  const shares = new Map(published.map(({ date, n }) => [date, n]));
+  const recent = [...new Set(days)].filter(d => shares.has(d)).sort().reverse();
+  const rows = db.prepare("SELECT date, COUNT(*) n FROM nav WHERE date BETWEEN ? AND ? AND nav > 0 GROUP BY date ORDER BY date")
+    .all(from, today).filter(({ date }) => shares.has(date));
   const byDate = new Map(rows.map(({ date, n }) => [date, n]));
   const history = rows.filter(({ date }) => date >= cutoff);
   const counts = history.map(({ n }) => n).sort((a, b) => a - b);
   const floor = counts.length > 10 ? counts[Math.floor(counts.length / 2)] * 0.9 : 0;
-  const published = db.prepare(`
-    SELECT COUNT(*) n FROM share s JOIN dayinfo d ON d.date = s.date
-    WHERE s.date = ? AND (d.has_sse = 1 OR d.has_ts = 1)
+  // 跨境 ETF 的净值会晚于份额。即使当天总行数已达标，也对最近三个交易日按代码查漏。
+  const missing = db.prepare(`
+    SELECT 1 FROM share s WHERE s.date = ? AND s.wan > 0 AND NOT EXISTS (
+      SELECT 1 FROM nav n WHERE n.code = s.code AND n.date = s.date AND n.nav > 0
+    ) LIMIT 1
   `);
-  const priority = recent.filter((date) => {
-    const total = published.get(date).n;
-    // 即使还没有足够的历史计算中位数，也要补取低于交易轴净值门槛的日期。
-    return total > 0 && (byDate.get(date) ?? 0) < Math.max(total / 2, floor);
-  });
+  const priority = recent.filter((date, i) =>
+    (byDate.get(date) ?? 0) < Math.max(shares.get(date) / 2, floor) || (i < 3 && missing.get(date))
+  );
   const old = history.filter(({ n }) => n < floor).map(({ date }) => date);
-  for (const date of [...new Set([...priority, ...old])].slice(0, maxDays)) {
+  const pending = new Set([...priority, ...old]);
+  pending.delete(fetchedDate); // 快照阶段刚请求过的净值留给下次更新复核
+  for (const date of [...pending].slice(0, maxDays)) {
     let values;
     try { values = await fetchNav(date); }
     catch { result.failed.push(date); continue; }
@@ -282,7 +295,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   const szseMs = Date.now() - tSzse0;
   // 2.02) 新旧缺口共用回补预算。写入后仍需通过下方原有的交易轴覆盖检查。
   if (hasToken()) {
-    const nav = await healRecentNav(db, { days, maxDays: Number(process.env.NAV_HEAL_DAYS || 12) });
+    const nav = await healRecentNav(db, { days, fetchedDate: anchor, maxDays: Number(process.env.NAV_HEAL_DAYS || 12) });
     if (nav.written.length && !quiet) log(`净值回补写入 ${nav.written.length} 天（${nav.written.join("、")}）`);
     if (nav.failed.length) note.push(`净值回补请求失败（${nav.failed.join("、")}），沿用已有数据`);
   }

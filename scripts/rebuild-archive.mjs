@@ -12,6 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { openDb, tradingDates } from "../lib/db.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
+import { readMarketDays } from "../lib/market.mjs";
 import { loadStore, buildTables } from "../lib/payloads.mjs";
 import { projectRoot } from "../lib/cli.mjs";
 
@@ -38,12 +39,7 @@ function rebuildTree(db, { taxonomy, dir }) {
   const etfs = new Set(Object.values(U.SUB).flatMap((m) => m.etfs.map((e) => e.code)));
   const counts = { subs: Object.keys(U.SUB).length, cats: U.CATS.length, etfs: etfs.size };
   const categories = U.CATS.map((c) => ({ key: c.key, label: c.label, color: c.color, subs: c.subs.length }));
-  const mkt = new Map(
-    db
-      .prepare("SELECT date, scope, shares, scale FROM market")
-      .all()
-      .map((r) => [`${r.date}|${r.scope}`, r])
-  );
+  const mkt = readMarketDays(db);
   const typeStmt = db.prepare("SELECT type, shares, scale, etfs FROM market_type WHERE date=? ORDER BY scale DESC");
 
   const keep = new Set();
@@ -55,13 +51,14 @@ function rebuildTree(db, { taxonomy, dir }) {
     for (const [name, s] of Object.entries(store.subs)) {
       sliced.subs[name] = {
         shares: s.shares.slice(0, i + 1),
+        pendingNav: s.pendingNav,
         scale: s.scale.slice(0, i + 1),
         flow: s.flow.slice(0, i + 1),
         coverage: s.coverage.slice(0, i + 1),
       };
     }
     const tables = buildTables(sliced, U);
-    const total = mkt.get(`${d}|ALL`);
+    const total = mkt.get(d)?.ALL;
     const snap = {
       date: d,
       taxonomy,
@@ -72,7 +69,7 @@ function rebuildTree(db, { taxonomy, dir }) {
         ? {
             date: d,
             total: { shares: total.shares, scale: total.scale },
-            byType: typeStmt.all(d).map((r) => ({ type: r.type, shares: r.shares, scale: r.scale, etfs: r.etfs })),
+            byType: total.scale == null ? [] : typeStmt.all(d).map((r) => ({ type: r.type, shares: r.shares, scale: r.scale, etfs: r.etfs })),
           }
         : null,
     };

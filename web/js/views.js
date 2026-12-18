@@ -211,11 +211,18 @@ export function renderOverview(app) {
   const r = state.rangeInfo;
   const stats = app.stats;
   const meta = app.meta || {};
+  const coverage = meta.sourceCoverage;
+  const daily = coverage?.date === meta.lastTradeDate ? coverage?.shares : null;
+  const exchanges = [["sse", "上交所"], ["szse", "深交所"]]
+    .filter(([key]) => Number.isSafeInteger(daily?.[key]) && daily[key] > 0)
+    .map(([key, label]) => label + " " + daily[key] + " 只");
   const host = document.getElementById("ovSub");
   if (host) {
     host.innerHTML = [
       `<span class="vh-optional">${esc(meta.title || "ETF 细分行业资金流向")}</span>`,
       `<span class="chip chip--line">数据截至 ${esc(meta.lastTradeDate || "—")}</span>`,
+      exchanges.length && !(app.market?.asOf === r?.to && app.market?.total?.scale?.at(-1) == null) ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
+      meta.pendingNav?.length ? `<span class="chip chip--warn" title="${esc(meta.pendingNav.join("、"))}">净值待补 · ${esc(meta.pendingNav.length)} 个小类</span>` : "",
       `<span class="chip chip--line">${esc(rangeText(app))}</span>`,
       meta.counts ? `<span class="chip chip--line vh-optional">${meta.counts.subs} 小类 / ${meta.counts.etfs} 只 ETF</span>` : "",
     ]
@@ -230,11 +237,25 @@ export function renderOverview(app) {
   renderOverviewWatch(app);
 }
 
+// 汇总不能把净值迟报的成分记作零。净申购不包含期初，规模只检查相应端点。
+export function pendingInRange(app, names, r = state.rangeInfo) {
+  let first = false, last = false, flowDate = null;
+  for (const name of names) {
+    for (const d of app.subs?.[name]?.pendingNav ?? []) {
+      if (d === r.from) first = true;
+      if (d === r.to) last = true;
+      if (d > r.from && d <= r.to && (!flowDate || d < flowDate)) flowDate = d;
+    }
+  }
+  return { first, last, flowDate };
+}
+
 /** 区间净申购（不含期初当天，Σ[i0+1..i1]）：优先 subs.flowSeries；旧数据退回 stats.flow */
 function flowSumRange(app, name) {
   const entry = app?.subs?.[name];
   const arr = Array.isArray(entry?.flowSeries) ? entry.flowSeries : null;
   const r = state.rangeInfo;
+  if (entry?.pendingNav?.some(d => d > r.from && d <= r.to)) return null;
   if (arr && r.fromIdx >= 0) {
     let sum = 0;
     let any = false;
@@ -251,23 +272,10 @@ function flowSumRange(app, name) {
   return st && st.flow != null && Number.isFinite(+st.flow) ? +st.flow : null;
 }
 
-function totalSeries(app) {
-  const r = state.rangeInfo;
-  const mkt = app.market;
-  if (mkt?.total?.scale?.length) {
-    const slice = (arr) => (Array.isArray(arr) ? arr.slice(r.fromIdx, r.toIdx + 1) : []);
-    return { scale: slice(mkt.total.scale), fromMarket: true };
-  }
-  // 兜底：用各大类规模序列相加
-  const n = Math.max(0, r.toIdx - r.fromIdx + 1);
-  const scale = new Array(n).fill(null);
-  for (const c of app.stats?.cats || []) {
-    for (let i = 0; i < n; i++) {
-      if (c.series[i] == null) continue;
-      scale[i] = (scale[i] || 0) + c.series[i];
-    }
-  }
-  return { scale, fromMarket: false };
+function marketPricing(mkt, date) {
+  const cov = mkt?.navCoverage;
+  const priced = cov?.date === date ? cov?.total : null;
+  return priced?.total ? ` · 已计价 ${priced.hit}/${priced.total} 只` : "";
 }
 
 function renderOverviewKpis(app) {
@@ -275,19 +283,14 @@ function renderOverviewKpis(app) {
   if (!host) return;
   const ready = !!app.subsReady;
   const r = state.rangeInfo;
-  const stats = app.stats;
-  const t = totalSeries(app);
-  const pick = (arr) => {
-    if (!arr?.length) return { first: null, last: null, delta: null, pct: null };
-    const first = arr.find((v) => v != null && Number.isFinite(+v));
-    let last = null;
-    for (let i = arr.length - 1; i >= 0; i--) if (arr[i] != null && Number.isFinite(+arr[i])) { last = +arr[i]; break; }
-    if (first == null || last == null) return { first: null, last: null, delta: null, pct: null };
-    const delta = last - +first;
-    return { first: +first, last, delta, pct: +first ? (delta / Math.abs(+first)) * 100 : null };
-  };
-  const sc = pick(t.scale);
+  const ms = marketRangeStats(app.market, r);
+  const sc = ms?.scale ?? { series: [], last: null, first: null, delta: null, pct: null };
+  const pricing = marketPricing(app.market, r.to);
+  const valuation = !ms ? "全市场数据暂缺" : r.to + (sc.last == null ? " 净值待补齐" : "") + pricing;
+  const missingDate = sc.last == null ? r.to : sc.first == null ? r.from : null;
   const allNames = Object.keys(app.subs || {}).filter((n) => n !== "__dates");
+  const missingFlow = ms?.dates.find((_, i) => i > 0 && sc.series[i] == null) ||
+    pendingInRange(app, allNames, r).flowDate;
   const flowEst = allNames.reduce((acc, n) => acc + (flowSumRange(app, n) || 0), 0);
   const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim();
   const up = getComputedStyle(document.documentElement).getPropertyValue("--up").trim();
@@ -307,6 +310,27 @@ function renderOverviewKpis(app) {
     if (v == null) return { num: "—", unit: "" };
     return big(v, unit);
   };
+  // 净值迟报时以明确标注日期的上一笔可用规模作参考，不代入当前区间收益。
+  const raw = app.meta?.sourceCoverage;
+  const nav = app.market?.navCoverage;
+  if (sc.last == null && ms && nav?.date === r.to && nav.total?.total > 0 && raw?.date === r.to &&
+      raw.shares?.sse > 0 && raw.shares?.szse > 0) {
+    let last = sc.series.length - 1;
+    while (last >= 0 && !Number.isFinite(sc.series[last])) last--;
+    const ref = fmtBig(last < 0 ? null : sc.series[last], "亿元");
+    const refLabel = last < 0 ? "区间内规模暂缺" : "截至 " + ms.dates[last];
+    const date = esc(r.to);
+    const hint = "净值覆盖达标后自动恢复区间指标。上一日规模只作参考，不参与本期涨跌计算。";
+    host.innerHTML = [
+      card("最近可用规模", ref.num, ref.unit, esc(refLabel),
+        last < 0 ? "" : sparkSVG(sc.series.slice(0, last + 1), { w: 160, h: 44, color: accent, area: true }),
+        "var(--accent)", hint),
+      card("净值计价进度", nav.total.hit + "/" + nav.total.total, "只", date + " 净值待补齐", "", "var(--ink-3)", hint),
+      card("上交所份额披露", String(raw.shares.sse), "只", date + " · 官方份额", "", "var(--accent)"),
+      card("深交所份额披露", String(raw.shares.szse), "只", date + (raw.szseVerifiedAt ? " · 已核验官方报表" : " · 官方份额"), "", "var(--accent)"),
+    ].join("");
+    return;
+  }
   const b1 = fmtBig(sc.last, "亿元");
   const catFlows = (app.cats || []).map((c) => ({
     key: c.key,
@@ -315,9 +339,8 @@ function renderOverviewKpis(app) {
   const catIn = catFlows.filter((c) => c.flow > 0).length;
   const catFlowSum = catFlows.reduce((acc, c) => acc + c.flow, 0);
   const cumulativeScale = [];
-  if (t.scale?.length) {
-    const base = t.scale.find((v) => v != null) ?? 0;
-    for (const v of t.scale) cumulativeScale.push(v == null ? null : v - base);
+  if (sc.delta != null) {
+    for (const v of sc.series) cumulativeScale.push(v == null ? null : v - sc.first);
   }
 
   host.innerHTML = [
@@ -325,16 +348,16 @@ function renderOverviewKpis(app) {
       "全市场规模",
       b1.num,
       b1.unit,
-      `<span class="dim">按最新净值折算 · ${esc(String(app.meta?.counts?.etfs ?? "—"))} 只 ETF</span>`,
-      t.scale ? sparkSVG(t.scale, { w: 160, h: 44, color: accent, area: true }) : "",
+      `<span class="dim">${esc(valuation)}</span>`,
+      sc.series.length ? sparkSVG(sc.series, { w: 160, h: 44, color: accent, area: true }) : "",
       "var(--accent)"
     ),
     card(
       "区间规模变化",
       sc.delta != null ? fmtSigned(Math.abs(sc.delta) >= 10000 ? sc.delta / 10000 : sc.delta, Math.abs(sc.delta) >= 10000 ? 2 : 1) : "—",
-      sc.delta != null && Math.abs(sc.delta) >= 10000 ? "万亿元" : "亿元",
-      !ready
-        ? pending
+      sc.delta == null ? "" : Math.abs(sc.delta) >= 10000 ? "万亿元" : "亿元",
+      ms && missingDate
+        ? `<span class="dim">${esc(missingDate)} 规模待补齐</span>`
         : sc.pct != null
           ? `<span class="delta ${sc.delta > 0 ? "delta--up" : sc.delta < 0 ? "delta--down" : "delta--flat"}">${fmtPct(sc.pct, 2)}</span><span class="dim">相对区间起点 · ${r.days} 个交易日</span>`
           : `<span class="dim">暂无区间数据</span>`,
@@ -343,9 +366,9 @@ function renderOverviewKpis(app) {
     ),
     card(
       "区间净申购",
-      ready ? fmtSigned(flowEst, 1) : "—",
-      "亿元",
-      !ready
+      ready && !missingFlow ? fmtSigned(flowEst, 1) : "—",
+      missingFlow ? "" : "亿元",
+      missingFlow ? `<span class="dim">${esc(missingFlow)} 净值待补齐</span>` : !ready
         ? pending
         : app.flowComplete
           ? `<span class="dim">逐日净申购累加（不含期初）</span><span class="chip chip--line chip--sm" title="口径：每日净申购（Δ份额 × 当日净值，拆分/合并已还原）逐日累加；不含期初当天（期初当天属于上一区间）">口径</span>`
@@ -356,9 +379,9 @@ function renderOverviewKpis(app) {
     ),
     card(
       "大类分化",
-      ready && app.cats.length ? `${catIn}/${app.cats.length}` : "—",
-      "类净申购",
-      ready
+      ready && !missingFlow && app.cats.length ? `${catIn}/${app.cats.length}` : "—",
+      missingFlow ? "" : "类净申购",
+      missingFlow ? `<span class="dim">${esc(missingFlow)} 净值待补齐</span>` : ready
         ? `<span class="dim">净申购合计</span><span class="delta ${catFlowSum > 0 ? "delta--up" : catFlowSum < 0 ? "delta--down" : "delta--flat"}">${esc(fmtSigned(catFlowSum, 1))} 亿元</span>`
         : pending,
       "",
@@ -409,20 +432,18 @@ function renderMarketBlock(app) {
     total: picks.series,
     unit,
   });
+  const end = state.rangeInfo.to;
   const sub = document.getElementById("mktSub");
   if (sub) {
-    const etfs = mkt.total?.etfs ? `全市场 ${mkt.total.etfs} 只 ETF` : "";
-    sub.textContent = ["规模", etfs, mkt.asOf ? `截至 ${mkt.asOf}` : ""].filter(Boolean).join(" · ");
+    const last = ms.dates.slice().reverse().find((_, i) => picks.series[picks.series.length - 1 - i] != null);
+    const asOf = last ? `规模截至 ${last}` : "区间内规模暂缺";
+    sub.textContent = asOf + marketPricing(mkt, end);
+    if (picks.last == null) sub.textContent += ` · ${end} 待补齐`;
   }
   const note = document.getElementById("mktNote");
   if (note) {
-    const szArr = ms.sz.scale;
-    const szLast = Array.isArray(szArr) ? szArr[szArr.length - 1] : undefined;
-    const stale = !szLast || szLast === 0;
-    const mktNote = mkt.note ? String(mkt.note).replace(/与细分行业页的「份额」口径不同/g, "与细分行业页的规模/净申购口径不同") : "";
-    note.innerHTML = `${mktNote ? esc(mktNote) : ""}${
-      stale ? `<span class="chip chip--warn" style="margin-left:8px">深市规模待补齐</span>` : ""
-    }`;
+    const gaps = picks.series.filter((v) => v == null).length;
+    note.textContent = [mkt.note, gaps ? `选定区间有 ${gaps} 天的规模待补齐。` : ""].filter(Boolean).join(" ");
   }
   renderTypeBars(app, mkt);
 }
@@ -431,7 +452,11 @@ function renderTypeBars(app, mkt) {
   const host = document.getElementById("typeBars");
   const empty = document.getElementById("typeEmpty");
   if (!host) return;
-  const list = Array.isArray(mkt.byType) ? mkt.byType.slice() : [];
+  const latest = mkt.total?.scale;
+  const waiting = Array.isArray(latest) && latest[latest.length - 1] == null;
+  const list = !waiting && Array.isArray(mkt.byType) ? mkt.byType.filter((r) => Number.isFinite(r.scale)) : [];
+  const message = empty?.querySelector(".state-desc");
+  if (message) message.textContent = waiting ? `${mkt.asOf || "最新交易日"} 净值待补齐，暂不计算占比。` : "暂无按类型分布数据。";
   if (!list.length) {
     host.innerHTML = "";
     if (empty) empty.hidden = false;
@@ -484,7 +509,7 @@ function renderCatGrid(app) {
       let s = stats?.byCat?.get(c.key);
       const scaleSum = (app.subsByCat?.get(c.key) || []).reduce((acc, name) => acc + (stats?.byName?.get(name)?.scale || 0), 0);
       let bondScale = null;
-      if (bond) {
+      if (bond && !s?.pendingNav) {
         bondScale = catScaleStats(app, c.key);
         if (bondScale) s = { ...s, pct: bondScale.pct, delta: bondScale.delta, series: bondScale.series, count: s?.count ?? 0 };
       }
@@ -502,7 +527,7 @@ function renderCatGrid(app) {
           } 小类</span>
         </span>
         <span class="catcard-mid">
-          <span class="catcard-val">${fmtPct(pct, 2)}</span>
+          <span class="catcard-val">${s?.pendingNav ? "净值待补" : fmtPct(pct, 2)}</span>
           <span class="chip ${(s?.delta || 0) > 0 ? "chip--up" : (s?.delta || 0) < 0 ? "chip--down" : "chip--flat"}">${esc(
         fmtSigned(s?.delta, 1)
       )} ${unit}</span>
@@ -512,7 +537,7 @@ function renderCatGrid(app) {
         }</span>
         <span class="catcard-foot">
           ${
-            bond
+            s?.pendingNav ? "<span>暂不计算区间变化</span>" : bond
               ? `<span>规模口径 ${bondScale ? cnum(bondScale.last, 0) + " 亿" : scaleSum ? cnum(scaleSum, 0) + " 亿" : "—"}</span><span class="chip chip--line chip--sm" title="债券 ETF 份额为面值 100 元口径，跨资产相加无意义，本卡按规模展示">面值口径</span>`
               : `<span>规模 ${scaleSum ? cnum(scaleSum, 0) + " 亿" : "—"}</span><span>${esc(dirCn(s?.delta))}</span>`
           }
@@ -690,19 +715,20 @@ export function renderWatch(app) {
     return;
   }
   const stats = watchNames.map((n) => app.stats?.byName?.get(n)).filter(Boolean);
-  const sumScale = stats.reduce((s, x) => s + (x.last || 0), 0);
-  const flow = watchNames.reduce((s, n) => s + (flowSumRange(app, n) || 0), 0);
-  const avgPct = stats.length ? stats.reduce((s, x) => s + (x.pct || 0), 0) / stats.length : null;
+  const gaps = pendingInRange(app, watchNames);
+  const sumScale = gaps.last ? null : stats.reduce((s, x) => s + (x.last || 0), 0);
+  const flow = gaps.flowDate ? null : watchNames.reduce((s, n) => s + (flowSumRange(app, n) || 0), 0);
+  const avgPct = !gaps.first && !gaps.last && stats.length ? stats.reduce((s, x) => s + (x.pct || 0), 0) / stats.length : null;
   if (kpis) {
     kpis.innerHTML = [
       kpiCard("自选数量", String(state.watch.length), "个", `<span class="dim">已覆盖 ${new Set(stats.map((s) => s.cat)).size} 个大类</span>`),
       kpiCard("合计规模", sumScale ? cnum(sumScale, 0) : "—", "亿元", `<span class="dim">${rangeText(app)}</span>`),
-      kpiCard("区间净申购", fmtSigned(flow, 1), "亿元", `<span class="dim">${app.flowComplete ? "逐日累加（一级申赎）" : "规模变化近似"}</span>`),
+      kpiCard("区间净申购", fmtSigned(flow, 1), flow == null ? "" : "亿元", gaps.flowDate ? "净值待补齐" : `<span class="dim">${app.flowComplete ? "逐日累加（一级申赎）" : "规模变化近似"}</span>`),
       kpiCard(
         "平均区间变化",
         fmtPct(avgPct, 2),
         "",
-        `<span class="delta ${flow > 0 ? "delta--up" : flow < 0 ? "delta--down" : "delta--flat"}">${esc(fmtSigned(flow, 1))} 亿元</span><span class="dim">${
+        gaps.first || gaps.last || gaps.flowDate ? "净值待补齐" : `<span class="delta ${flow > 0 ? "delta--up" : flow < 0 ? "delta--down" : "delta--flat"}">${esc(fmtSigned(flow, 1))} 亿元</span><span class="dim">${
           app.flowComplete ? "区间净申购" : "净申购估算"
         }</span>`,
         avgPct != null ? (avgPct >= 0 ? "var(--up)" : "var(--down)") : undefined
@@ -748,7 +774,7 @@ export function syncCatHeading(app) {
   const focused = !!(state.sub && (app.subsByCat?.get(key) || []).includes(state.sub));
   if (title) title.textContent = focused ? state.sub : c.label;
   if (!sub) return;
-  const flow = app.catFlowOf
+  const flow = pendingInRange(app, app.subsByCat?.get(key) || []).flowDate ? null : app.catFlowOf
     ? app.catFlowOf(key)
     : (app.subsByCat?.get(key) || []).reduce((s, n) => s + flowEstimate(app.stats?.byName?.get(n)), 0);
   sub.innerHTML = [
@@ -760,7 +786,7 @@ export function syncCatHeading(app) {
       summary?.pct,
       2
     )}</span>`,
-    `<span class="dim">区间净申购 ${esc(fmtSigned(flow, 1))} 亿元</span>`,
+    `<span class="dim">区间净申购 ${flow == null ? "净值待补" : esc(fmtSigned(flow, 1)) + " 亿元"}</span>`,
     state.compare.length
       ? `<span class="cmp-chips"><span class="dim">对比 ${state.compare.length} 个</span>${state.compare
           .map(
@@ -898,10 +924,11 @@ function renderCatSide(app, key) {
   const names = app.subsByCat?.get(key) || [];
   const stats = names.map((n) => app.stats?.byName?.get(n)).filter(Boolean);
   const known = stats.filter((x) => Number.isFinite(x.first) && Number.isFinite(x.last));
-  const first = known.reduce((s, x) => s + (x.first || 0), 0);
-  const last = known.reduce((s, x) => s + (x.last || 0), 0);
-  const flow = names.reduce((s, n) => s + (flowSumRange(app, n) || 0), 0);
-  const pct = first ? ((last - first) / Math.abs(first)) * 100 : null;
+  const gaps = pendingInRange(app, names);
+  const first = gaps.first ? null : known.reduce((s, x) => s + (x.first || 0), 0);
+  const last = gaps.last ? null : known.reduce((s, x) => s + (x.last || 0), 0);
+  const flow = gaps.flowDate ? null : names.reduce((s, n) => s + (flowSumRange(app, n) || 0), 0);
+  const pct = first && last != null ? ((last - first) / Math.abs(first)) * 100 : null;
   const startFb = known.filter((x) => x.lowStart);
   const endFb = known.filter((x) => x.lowEnd);
   const fbTip = (list, which) => {
@@ -912,9 +939,9 @@ function renderCatSide(app, key) {
       .join("、");
     return `${which === "start" ? "期初" : "期末"}回退：${shown}${list.length > 4 ? ` 等 ${list.length} 个` : ""}`;
   };
-  const startBadge = startFb.length ? `<span class="cov-badge" title="${esc(fbTip(startFb, "start"))}" tabindex="0" role="note">回退</span>` : "";
-  const endBadge = endFb.length ? `<span class="cov-badge" title="${esc(fbTip(endFb, "end"))}" tabindex="0" role="note">回退</span>` : "";
-  const pctBadge = startFb.length || endFb.length ? `<span class="cov-badge" title="${esc([startFb.length ? fbTip(startFb, "start") : "", endFb.length ? fbTip(endFb, "end") : ""].filter(Boolean).join("；"))}" tabindex="0" role="note">回退</span>` : "";
+  const startBadge = gaps.first ? "净值待补" : startFb.length ? `<span class="cov-badge" title="${esc(fbTip(startFb, "start"))}" tabindex="0" role="note">回退</span>` : "";
+  const endBadge = gaps.last ? "净值待补" : endFb.length ? `<span class="cov-badge" title="${esc(fbTip(endFb, "end"))}" tabindex="0" role="note">回退</span>` : "";
+  const pctBadge = gaps.first || gaps.last ? "" : startFb.length || endFb.length ? `<span class="cov-badge" title="${esc([startFb.length ? fbTip(startFb, "start") : "", endFb.length ? fbTip(endFb, "end") : ""].filter(Boolean).join("；"))}" tabindex="0" role="note">回退</span>` : "";
   if (kpis) {
     kpis.innerHTML = `<div><dt>区间起点规模</dt><dd class="num">${esc(cnum(first, 1))}<span class="unit">亿元</span>${startBadge}</dd></div>
       <div><dt>区间终点规模</dt><dd class="num">${esc(cnum(last, 1))}<span class="unit">亿元</span>${endBadge}</dd></div>
