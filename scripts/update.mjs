@@ -13,6 +13,7 @@ import { rebuild, refreshFunds, exportSeriesJson, ingestExchangeRange, ingestTus
 import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
 import { readMarketDays } from "../lib/market.mjs";
+import { recoverQdii } from "../lib/qdii-nav.mjs";
 import { buildSite } from "../lib/build/site.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
@@ -147,7 +148,8 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
     ) LIMIT 1
   `);
   const priority = recent.filter((date, i) =>
-    (byDate.get(date) ?? 0) < shares.get(date) / 2 || (i < 3 && missing.get(date))
+    (byDate.get(date) ?? 0) < shares.get(date) / 2 || (i < 3 && missing.get(date)) ||
+      Object.keys(metaGet(db, "nav:qdii:" + date, {})).length > 0
   );
   // 只有旧库和首次入库日缺少真实计价统计时，才使用行数作保守补救。
   const old = history.filter(({ date, n }) =>
@@ -156,7 +158,15 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
   const historyKey = "nav:repair-attempts";
   const previous = metaGet(db, historyKey, {});
   const attempts = {};
-  const backlog = new Set([...gaps.filter(d => shares.has(d) && missing.get(d)), ...old]);
+  // 少量跨境成分迟报时两市仍能过 99% 的全市场线，小类却不完整。按代码检查并独立复核。
+  const crossBorderFrom = new Date(now - 45 * 86400000).toISOString().slice(0,10);
+  const crossBorder = db.prepare(`
+    SELECT DISTINCT s.date FROM share s JOIN fund f ON f.code=s.code
+    JOIN quote q ON q.date=s.date AND q.code=s.code LEFT JOIN nav n ON n.date=s.date AND n.code=s.code
+    WHERE s.date BETWEEN ? AND ? AND s.wan>0 AND q.close>0 AND f.name LIKE '%ETF%' AND f.name LIKE '%QDII%'
+      AND (n.nav IS NULL OR n.nav<=0) ORDER BY s.date DESC
+  `).all(crossBorderFrom,today).map(r => r.date).filter(d => shares.has(d));
+  const backlog = new Set([...gaps.filter(d => shares.has(d) && missing.get(d)), ...crossBorder, ...old]);
   const retryable = [];
   for (const d of backlog) {
     const last = Number(previous?.[d]);
@@ -166,7 +176,7 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
     else retryable.push(d);
   }
   // 最近缺口从新到旧。旧库兜底维持原顺序。已尝试但尚未补齐的日期排到同组末尾。
-  const gapSet = new Set(gaps);
+  const gapSet = new Set([...gaps, ...crossBorder]);
   retryable.sort((a, b) => Number(gapSet.has(b)) - Number(gapSet.has(a)) ||
     (Number(previous?.[a]) || 0) - (Number(previous?.[b]) || 0) ||
     (gapSet.has(a) ? b.localeCompare(a) : a.localeCompare(b)));
@@ -431,6 +441,14 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     if (!quiet && q.days) log(`行情：${q.days} 天 / ${q.rows} 行`);
   } catch (e) {
     warn.push("行情更新失败：" + String(e.message || e).slice(0, 60));
+  }
+  // 只复核前一交易日及近期仍缺净值的跨境 ETF。接口不可用时留空，沿用主流程。
+  if (process.env.QDII_NAV !== "0") {
+    try {
+      const extra = await recoverQdii(db, { includeBacklog: true });
+      if (!quiet) log("QDII NAV", JSON.stringify(extra));
+      if (extra.stopped) note.push("跨境净值补充源暂不可用，保留已核验净值");
+    } catch { note.push("跨境净值补充失败，稍后自动复查"); }
   }
   try {
     const evs = detectShareEvents(db);
