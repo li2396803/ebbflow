@@ -1,0 +1,127 @@
+// Ebbflow Pages data mirror. Only published JSON ever comes from the fixed GitHub site.
+// The application shell and the verified baseline stay on Cloudflare Pages.
+const publisher = 'https://li2396803.github.io/ebbflow';
+const digestRE = /^[a-f0-9]{64}$/;
+const dateRE = /^\d{4}-\d\d-\d\d$/;
+const sha = async b => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',b)),c=>c.toString(16).padStart(2,'0')).join('');
+const fileRE = /^(?:meta|market|tables|index|quality|subs|(?:charts-|etf-ranges\/)[\p{L}\p{N}_-]{1,60})\.json$/u;
+function valid(next,base) {
+  return next && next.initialized===true && next.repo===base.repo && next.taxonomy===base.taxonomy &&
+    dateRE.test(next.lastTradeDate) && next.lastTradeDate>=base.lastTradeDate &&
+    next.range?.to===next.lastTradeDate && Date.parse(next.updatedAt)>=Date.parse(base.updatedAt) &&
+    Date.parse(next.updatedAt)<Date.now()+300000 && next.files &&
+    Object.keys(base.files).every(k=>digestRE.test(next.files[k])) &&
+    Object.keys(next.files).length<=100 && Object.entries(next.files).every(([n,v])=>fileRE.test(n)&&digestRE.test(v));
+}
+function json(data,source,age=0) {
+  return new Response(data,{headers:{'Content-Type':'application/json; charset=utf-8',
+    'Cache-Control':age?'public,max-age='+age:'no-store','X-Content-Type-Options':'nosniff',
+    'X-Ebbflow-Source':source,...(source==='offline'?{'X-Ebbflow-Cache':'offline'}:{})}});
+}
+const raw = async (path,limit) => {
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),5000);
+  try {
+    const r=await fetch(publisher+path,{redirect:'manual',signal:controller.signal,headers:{Accept:'application/json'}});
+    if(r.status!==200)throw Error('status-'+r.status);
+    if (!/^application\/json\b/i.test(r.headers.get('content-type')||'') ||
+        Number(r.headers.get('content-length'))>limit) throw Error('unavailable');
+    const bytes=await r.arrayBuffer();
+    if(!bytes.byteLength||bytes.byteLength>limit) throw Error('bad size');
+    return bytes;
+  } finally {clearTimeout(timer)}
+};
+export default {
+  async fetch(req,env,ctx) {
+    const url=new URL(req.url);
+    if (!['GET','HEAD'].includes(req.method) || !url.pathname.startsWith('/data/')) return env.ASSETS.fetch(req);
+    const root=url.pathname.startsWith('/data/legacy/')?'/data/legacy/':'/data/';
+    let name;
+    try{name=decodeURIComponent(url.pathname.slice(root.length))}catch{return new Response(null,{status:400})}
+    const archive=/^archive\/\d{4}-\d\d-\d\d\.json$/.test(name);
+    const special=archive||['lastrun.json','signature.json'].includes(name);
+    if(!special&&!fileRE.test(name))return env.ASSETS.fetch(req);
+    const path=root+name.split('/').map(encodeURIComponent).join('/');
+    const local=p=>env.ASSETS.fetch(new Request(url.origin+p));
+    const respond=(b,s)=>json(req.method==='HEAD'?null:b,s);
+    const cache=caches.default;
+    const read=async key=>{try{return await cache.match(url.origin+key)}catch{return null}};
+    const keep=(key,b,ttl)=>ctx.waitUntil(cache.put(url.origin+key,json(b,'verified',ttl)).catch(()=>{}));
+    if(archive) {
+      const day=name.slice(8,-5);
+      if (day<'2021-11-22'||day>new Date().toISOString().slice(0,10))return new Response(null,{status:404});
+    }
+    if(special) {
+      const key='/__ef3'+path;
+      let hit=await read(key);
+      if(hit)return respond(hit.body,'edge');
+      try{const bytes=await raw(path+'?mirror='+Math.floor(Date.now()/60000),4194304);
+        JSON.parse(new TextDecoder().decode(bytes));keep(key,bytes,archive?86400:60);return respond(bytes,'github');
+      }catch{
+        const fallback=await env.ASSETS.fetch(req);
+        return fallback.headers.get('content-type')?.includes('application/json')?fallback:new Response(null,{status:404});
+      }
+    }
+    const metaPath=root+'meta.json';
+    const baseline=await (await local(metaPath)).json();
+    const version=url.searchParams.get('v')||'';
+    if(version&&!digestRE.test(version))return new Response(null,{status:400});
+    if(version && baseline.files[name]===version) return env.ASSETS.fetch(req);
+    const fileKey=d=>'/__ef3'+path+'?v='+d;
+    if(version){const c=await read(fileKey(version));if(c)return respond(c.body,'edge')}
+    let meta,source;
+    const key='/__ef3'+metaPath+'?floor='+encodeURIComponent(baseline.updatedAt);
+    const parse=b=>JSON.parse(new TextDecoder().decode(b));
+    // A new manifest is usable only if its matching dated axis is already available.
+    const axisReady=async (v,download)=>{
+      const id=v.files['market.json'];
+      if(id===baseline.files['market.json'])return v.lastTradeDate===baseline.lastTradeDate;
+      const marketPath=root+'market.json',slot='/__ef3'+marketPath+'?v='+id;
+      if(await read(slot))return true;
+      if(!download)return false;
+      const bytes=await raw(marketPath+'?v='+id,2097152);
+      if(await sha(bytes)!==id)return false;
+      const dates=parse(bytes).dates;
+      if(!Array.isArray(dates)||dates.length<3||dates.at(-1)!==v.lastTradeDate)return false;
+      await cache.put(url.origin+slot,json(bytes,'verified',259200));
+      return true;
+    };
+    const latest=await read(key);
+    if(latest){meta=await latest.arrayBuffer();source='edge'}
+    else {
+      const prior=await read(key+'&saved=1');
+      const saved=prior?await prior.arrayBuffer():null;
+      try{
+        const fresh=await raw(metaPath+'?mirror='+Math.floor(Date.now()/60000),65536);
+        const candidate=parse(fresh);
+        if(!valid(candidate,baseline)||(saved&&!valid(candidate,parse(saved)))) throw Error('invalid version');
+        if(!await axisReady(candidate,true))throw Error('missing axis');
+        meta=fresh;source='github';
+        keep(key,meta,60);keep(key+'&saved=1',meta,259200);
+      }catch(error){
+        if(saved){meta=saved;source='offline'}
+        else if(name==='meta.json'){
+          const fallback=respond((await local(metaPath)).body,'offline');
+          const known=/^(status-[0-9]{3}|missing axis|unavailable|bad size|invalid version)$/.test(error.message);
+          fallback.headers.set('X-Ebbflow-Fallback',known?error.message:'network');
+          return fallback;
+        }
+      }
+    }
+    if(name==='meta.json'){
+      if(source!=='github'&&!await axisReady(parse(meta),false))return respond((await local(metaPath)).body,'offline');
+      return respond(meta,source);
+    }
+    const target=(meta?parse(meta):baseline).files[name];
+    if(!target||version&&version!==target)return new Response(null,{status:409,headers:{'Cache-Control':'no-store'}});
+    if(baseline.files[name]===target)return env.ASSETS.fetch(req);
+    const cached=await read(fileKey(target));
+    if(cached)return respond(cached.body,'edge');
+    try{
+      const bytes=await raw(path+'?v='+target,4194304);
+      if(await sha(bytes)!==target)throw Error('wrong version');
+      keep(fileKey(target),bytes,259200);
+      return respond(bytes,'github');
+    }catch{return new Response(null,{status:503,headers:{'Cache-Control':'no-store'}})}
+  }
+};

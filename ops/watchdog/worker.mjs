@@ -1,3 +1,4 @@
+import { monitor } from './monitor.mjs';
 import { inspect, dispatch, slotFor } from "./policy.mjs";
 import { exchange, serve, setup } from "./exchange.mjs";
 
@@ -29,6 +30,13 @@ export async function tick(scheduledTime, env, now = Date.now(), request = fetch
     return "outside-check";
   }
   const slot = slotFor(scheduledTime, early ? "early" : time === "02:47" ? "am" : "pm");
+  if (env.MONITOR_ENABLED === "true" && env.DISPATCH_ENABLED !== "true") {
+    const health = await monitor(slot, env, now, request);
+    if (health.site !== "in-sync" || (!early && slot.am && health.origin < slot.target)) {
+      console.warn("publication-check", JSON.stringify(health));
+    }
+    return JSON.stringify(health);
+  }
   const { reason, runsToday } = await inspect(slot, now, env.GITHUB_TOKEN, request);
   if (reason !== "eligible") return reason;
   if (runsToday >= 2) return "insufficient-budget";
