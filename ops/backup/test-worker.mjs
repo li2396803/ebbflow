@@ -15,7 +15,7 @@ function fixture(opts={}) {
   const request=async(url,options)=>{
     const u=new URL(url);
     assert.equal(u.origin,"https://li2396803.github.io");
-    assert.equal(options.redirect,"error");
+    assert.equal(options.redirect,"manual");
     assert.equal(options.headers,undefined);
     calls.push(u.pathname);
     const key=u.pathname.slice(9);
@@ -46,4 +46,14 @@ test('rollback, split releases, invalid dates and oversized or corrupt uploads c
     {manifest:{sha256:"a".repeat(64)}},{fail:true}]){
     const f=fixture(opts);await assert.rejects(f.run());assert.equal(f.writes.length,0);
   }
+});
+
+test("a redirected archive stops before reading any other resource or changing KV", async () => {
+  const urls=[];
+  await assert.rejects(archive({}, now, async (url, init) => {
+    urls.push(url);
+    assert.equal(init.redirect, "manual");
+    return new Response(null, {status:302, headers:{Location:'https://other.invalid/'}});
+  }), /archive-unavailable/);
+  assert.equal(urls.length, 1);
 });
