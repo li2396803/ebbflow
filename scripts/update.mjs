@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { openDb, putShares, recordRun, metaSet, metaGet, dbStats, tradingDates, axisDiagnostics, dayCoverage, coverageBand } from "../lib/db.mjs";
-import { fetchSseDay, fetchSzseSnapshot, fetchSzseHistory, candidateDates, mapLimit } from "../lib/sources.mjs";
+import { fetchSseDay, fetchSzseSnapshot, fetchSzseHistory, candidateDates, mapLimit, sourceDiagnostic } from "../lib/sources.mjs";
 import { shareOnDate, navOnDate, hasToken, bindBudget, callStats } from "../lib/tushare.mjs";
 import { acquireLock, releaseLock, lockInfo } from "../lib/lock.mjs";
 import { assessDay, BAND } from "../lib/invariants.mjs";
@@ -292,7 +292,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
       } catch {}
       // 修复尝试 2：深交所历史接口（同一份数据的另一个入口）
       try {
-        const r = await fetchSzseHistory(d);
+        const r = process.env.SZSE === "0" ? null : await fetchSzseHistory(d);
         const n = r ? Object.keys(r.shares ?? {}).length : 0;
         if (n >= 100) {
           szseWrite(r.date, r.shares, "历史补");
@@ -336,16 +336,13 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   try {
     // 整体超时兜住：getJson 内部有 4 次重试 × 30s，被拦时首个请求就能拖 27 秒；
     // 这里用 Promise.race 硬性限制在 9 秒，超时就当本次不可用（深市由 Tushare 兜底）。
-    const snap = await Promise.race([
-      fetchSzseSnapshot(),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("深交所整体超时 9s")), 9000)),
-    ]);
+    const snap = await fetchSzseSnapshot();
     const n = Object.keys(snap.shares).length;
     // 报告日要落在本次窗口内，且不能比已知最新交易日还旧，避免把陈旧快照写回去
     const knownLatest = tradingDates(db).at(-1) ?? "";
     // 快照报告日 = 查询日，数据 = 上一交易日；落库必须用数据日，否则会把旧值当新值写进去
     const dataDate = prevTradingDate(db, snap.reportDate || snap.date);
-    if (dataDate && n > 100 && dataDate >= from && dataDate >= knownLatest) {
+    if (dataDate && n > 100 && dataDate >= from && dataDate >= knownLatest && dataDate <= end) {
       szseWrite(dataDate, snap.shares, "快照");
       if (snap.names) {
         try {
@@ -365,16 +362,22 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     }
   } catch (e) {
     note.push("深交所快照不可达（已由 Tushare 覆盖深市，完整性由闸门校验）：" + String(e.message || e).slice(0, 40));
-    // 兜底：按日期走历史接口。但如果是「整体超时」说明这个出口 IP 被拦，
-    // 历史接口同样会失败（还要再烧 4×30s 重试），直接跳过。
-    const hardTimeout = /整体超时/.test(String(e.message || ""));
-    if (!hardTimeout) {
-      for (const d of [end, ...days.slice(-3).reverse()]) {
-        try {
-          const r = await fetchSzseHistory(d);
-          if (r && szseWrite(r.date, r.shares, "历史")) break;
-        } catch {}
+  }
+  // 官方覆盖与时间轴完整性分开：即使 Tushare 已出齐也尝试历史接口。
+  const deadline = Date.now() + 12000;
+  const officialCount = db.prepare("SELECT COUNT(*) n FROM share WHERE date=? AND src='szse'");
+  for (const d of [...new Set([end, ...days.slice(-5).reverse()])]) {
+    if (!d || d > end || deadline <= Date.now()) continue;
+    // 仅对已进入交易日轴的日期补抓；不把未发布日当作交易日。
+    if (!tradingDates(db).includes(d)) continue;
+    if (officialCount.get(d).n >= 100) continue;
+    try {
+      const r = await fetchSzseHistory(d, { budgetMs: Math.min(6000, deadline - Date.now()) });
+      if (r && r.date === d && szseWrite(d, r.shares, "历史")) {
+        if (d === end) szseInfo = { date: d, count: Object.keys(r.shares).length };
       }
+    } catch (e) {
+      note.push("深交所历史 " + d + "：" + JSON.stringify(sourceDiagnostic(e)));
     }
   }
   } // SZSE !== "0"（本地可用 SZSE=0 强制跳过）
@@ -390,15 +393,15 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     for (const d of [...days].reverse().slice(0, 3)) {
       try {
         const r = await shareOnDate(d);
-        const n = r ? Object.keys(r).length : 0;
+        const n = r?.size ?? 0;
         if (n >= floor) { suspect = { date: d, rows: r }; break; }
       } catch {}
     }
     if (suspect) {
       const { date: d, rows } = suspect;
-      putShares(db, d, Object.fromEntries(Object.entries(rows).map(([c, w]) => [c, { wan: w, src: "ts" }])));
+      putShares(db, d, Object.fromEntries([...rows].map(([c, w]) => [c, { wan: w, src: "ts" }])));
       markDaySource(db, d, "ts");
-      warn.push(`交易所接口疑似异常：${d} 上交所返回 0 行，Tushare 有 ${Object.keys(rows).length} 只，已用 Tushare 兜底`);
+      warn.push(`交易所接口疑似异常：${d} 上交所返回 0 行，Tushare 有 ${rows.size} 只，已用 Tushare 兜底`);
       if (!quiet) log(`⚠ 上交所接口疑似异常（${d} 返回空但 Tushare 有数据），已兜底`);
     }
   }
