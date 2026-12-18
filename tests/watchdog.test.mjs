@@ -31,7 +31,7 @@ function fixture(options = {}) {
   const sent = [];
   const request = async (url, init) => {
     const u = new URL(url);
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     assert.ok(init.signal instanceof AbortSignal);
     if (u.host === "li2396803.github.io") {
       assert.equal(init.headers.Authorization, undefined);
@@ -139,7 +139,7 @@ test("并发检查、重启与重复触发只允许一次真实占位", async t 
 });
 
 test("超时、服务端错误都保留占位，状态不明时不重发", async t => {
-  for (const options of [{ timeout: true }, { status: 500 }]) {
+  for (const options of [{ timeout: true }, { status: 307 }, { status: 500 }]) {
     const f = fixture(options), settings = { ...enabled, SLOTS: registry(t) };
     await assert.rejects(tick(morning, settings, morning, f.request));
     assert.equal(await tick(morning, settings, morning, f.request), "already-reserved");

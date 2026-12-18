@@ -47,3 +47,9 @@
 工作流仅向“增量更新数据”步骤传入这些可选参数。两项均为空时默认直连。
 
 只支持带 `Authorization: Bearer <密钥>` 的 `GET /v1/szse/YYYY-MM-DD/metadata.json` 和同日期的 `report.xlsx`。仅限最近 14 个自然日内且已过 T+1 北京时间 09:00 的已知交易日。公网请求不能指定上游地址或附加参数，也不能发起工作流。拒绝跳转。每个日期和文件五分钟内最多向交易所请求一次，所有文件与内部探测合计每小时最多 30 次。交易所返回 401、403、429 会暂停该交易所一小时。文件响应保留真实抓取时间，客户端仍复核原始报表。配置错误、中转不可用或上游明确拒绝时，不切换出口重试。移除两项凭据、关闭公网路由即可回到默认直连。
+
+## 从 GitHub 部署 Cloudflare
+
+[Cloudflare Worker](../.github/workflows/cloudflare.yml) 工作流对 PR 只做测试、Wrangler 试构建和归档。在 master 上合入 Worker 更新或从 Actions 人工执行时，会检查 Actions 中的 `CLOUDFLARE_ACCOUNT_ID`、`CLOUDFLARE_API_TOKEN`。令牌应限制到目标账户和所需的 Worker 权限。缺少配置时不会发布。构建通过与实际发布分开记录。
+
+部署默认启用早间检查并关闭自动派发，Worker 没有公开入口。若要派发，同时设置仅此仓库的 Actions 读写令牌 `EBBFLOW_WATCHDOG_TOKEN`（Actions Secret）和 `EBBFLOW_WATCHDOG_ENABLED=true`（Actions Variable），再执行工作流。部署时用仅限当前进程的临时文件将前者写为 Worker Secret `GITHUB_TOKEN`。该凭据与任务自身的临时令牌相互独立。部署完成后回读云端定时器校验。撤销权限时应在账户中撤销令牌，Wrangler 更新会保留未在配置中提及的旧密钥。

@@ -1,0 +1,120 @@
+name: Cloudflare Worker
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/cloudflare.yml"
+      - "ops/watchdog/**"
+      - "tests/watchdog.test.mjs"
+  push:
+    branches: [master]
+    paths:
+      - ".github/workflows/cloudflare.yml"
+      - "ops/watchdog/**"
+
+permissions:
+  contents: read
+concurrency:
+  group: ebbflow-worker-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  WRANGLER_SEND_METRICS: "false"
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - run: node --test tests/watchdog.test.mjs
+      - name: Compile with Wrangler and validate bindings
+        working-directory: ops/watchdog
+        run: |
+          npx --yes wrangler@4.175.0 deploy --dry-run --outdir "$RUNNER_TEMP/worker" --var EARLY_ENABLED:true
+          test -s "$RUNNER_TEMP/worker/worker.js" || test -s "$RUNNER_TEMP/worker/worker.mjs"
+      - name: Bundle for inspection
+        uses: actions/upload-artifact@v4
+        with:
+          name: ebbflow-watchdog-${{ github.sha }}
+          path: ${{ runner.temp }}/worker
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - name: Check deployment configuration
+        id: config
+        env:
+          HAS_ACCOUNT: ${{ (secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID || secrets.CF_ACCOUNT_ID) != '' }}
+          HAS_CREDENTIAL: ${{ (secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN) != '' }}
+          ENABLE: ${{ vars.EBBFLOW_WATCHDOG_ENABLED == 'true' }}
+          CAN_DISPATCH: ${{ secrets.EBBFLOW_WATCHDOG_TOKEN != '' }}
+        run: |
+          if [[ "$HAS_ACCOUNT" != true || "$HAS_CREDENTIAL" != true ]]; then
+            echo "::warning::Worker build verified, deployment skipped. Configure CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN."
+            echo '### Cloudflare 尚未发布，缺少部署配置' >> "$GITHUB_STEP_SUMMARY"
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            exit 0
+          fi
+          if [[ "$ENABLE" == true && "$CAN_DISPATCH" != true ]]; then
+            echo "::error::Dispatch enabled but EBBFLOW_WATCHDOG_TOKEN is missing. Existing Worker unchanged."
+            exit 1
+          fi
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        if: steps.config.outputs.ready == 'true'
+        with:
+          node-version: "24"
+      - name: Install pinned deployment CLI
+        if: steps.config.outputs.ready == 'true'
+        run: npm install --prefix "$RUNNER_TEMP/cli" --ignore-scripts --no-audit --no-fund wrangler@4.175.0
+      - name: Deploy private scheduler and verify its three triggers
+        if: steps.config.outputs.ready == 'true'
+        working-directory: ops/watchdog
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID || secrets.CF_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CF_API_TOKEN }}
+          ENABLE: ${{ vars.EBBFLOW_WATCHDOG_ENABLED == 'true' }}
+          SCHEDULER_TOKEN: ${{ secrets.EBBFLOW_WATCHDOG_TOKEN }}
+        run: |
+          set -euo pipefail
+          umask 077
+          args=(--strict --var EARLY_ENABLED:true --var "DISPATCH_ENABLED:$ENABLE")
+          if [[ -n "$SCHEDULER_TOKEN" ]]; then
+            file=$(mktemp --suffix=.json)
+            trap 'rm -f "$file"' EXIT
+            node -e 'process.stdout.write(JSON.stringify({GITHUB_TOKEN:process.env.SCHEDULER_TOKEN}))' > "$file"
+            args+=(--secrets-file "$file")
+          fi
+          unset SCHEDULER_TOKEN
+          "$RUNNER_TEMP/cli/node_modules/.bin/wrangler" deploy "${args[@]}"
+          node --input-type=module - <<'JS'
+          import { readFileSync } from "node:fs";
+          const id = process.env.CLOUDFLARE_ACCOUNT_ID;
+          if (!/^[0-9a-f]{32}$/i.test(id)) throw Error("Invalid account identifier");
+          const url = "https://api.cloudflare.com/client/v4/accounts/" + id + "/workers/scripts/ebbflow-watchdog/schedules";
+          const response = await fetch(url, { redirect: "error", signal: AbortSignal.timeout(15000),
+            headers: { Authorization: "Bearer " + process.env.CLOUDFLARE_API_TOKEN } });
+          if (!response.ok) throw Error("Schedule readback HTTP " + response.status);
+          const body = await response.json();
+          const expected = JSON.parse(readFileSync("wrangler.toml", "utf8").match(/^crons = (.+)$/m)[1]);
+          const actual = body.result?.schedules ?? body.result;
+          if (!body.success || !Array.isArray(actual) || actual.length !== expected.length ||
+              !expected.every(c => actual.some(row => row.cron === c))) throw Error("Cron verification failed");
+          console.log("Validated", expected.length, "schedules");
+          JS
+          echo "### Cloudflare 已发布并回读定时器，自动派发 $ENABLE" >> "$GITHUB_STEP_SUMMARY"
