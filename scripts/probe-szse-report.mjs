@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fetchSzseReport } from "../lib/szse-report.mjs";
+import { fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
 import { sourceDiagnostic } from "../lib/sources.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
 
@@ -40,7 +41,12 @@ if (isMain(import.meta.url)) {
   const root = projectRoot(import.meta.url);
   const quality = JSON.parse(fs.readFileSync(path.join(root, "data", "quality.json"), "utf8"));
   const date = value("--date") || quality.days?.at(-1)?.date;
+  // 与生产使用相同的官方日期、总数与首页检查，保留单文件诊断入口。
+  const verified = (day, { budgetMs, rawDir }) => fetchVerifiedSzseReport(day, {
+    budgetMs, relay: null, fetchReport: (d, options) => fetchSzseReport(d, { ...options, rawDir }),
+  });
   const result = await probeSzseReport(date, {
+    fetchReport: args.includes("--verified") ? verified : fetchSzseReport,
     budgetMs: Number(value("--budget-ms") || 15000), outputDir: value("--output"),
   });
   console.log(JSON.stringify(result, null, 2));

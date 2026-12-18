@@ -3,8 +3,9 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
-import { test, assertEq } from "../framework.mjs";
-import { openDb, putShares, putNav, markDaySource } from "../../lib/db.mjs";
+import { test, assertEq, assertDeepEq } from "../framework.mjs";
+import { openDb, putShares, putNav, markDaySource, axisDiagnostics, navMap } from "../../lib/db.mjs";
+import { healRecentNav } from "../../scripts/update.mjs";
 import { backfillTushare } from "../../scripts/backfill.mjs";
 import { backfillNav } from "../../scripts/backfill-nav.mjs";
 import { checkDbIntegrity, snapshotDb } from "../../scripts/snapshot-db.mjs";
@@ -103,6 +104,63 @@ test("净值回补：只扫描该日实际披露份额的 ETF，跳过未上市�
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("净值自愈：净值零行日即使未被份额快照选中也能修复，空响应和未出齐数据仍不进轴", async () => {
+  const db = openDb(":memory:");
+  const date = "2026-12-17", now = Date.parse("2026-12-18T05:00:00Z");
+  try {
+    putNav(db, [["510300", "2026-12-16", 1]]);
+    putShares(db, date, { "510300": 100, "510500": 200, "159919": 300, "159915": 400 });
+    markDaySource(db, date, "sse");
+    const calls = [];
+    const run = (entries) => healRecentNav(db, {
+      days: [date, "2026-12-18"], now, maxDays: 1,
+      fetchNav: async d => { calls.push(d); return new Map(entries); },
+    });
+    assertEq(axisDiagnostics(db).excluded[0].reason, "nav_thin");
+    assertDeepEq((await run([])).written, []);
+    assertEq(navMap(db, date).size, 0);
+    await run([["510300", 1]]);
+    assertEq(axisDiagnostics(db).excluded[0].reason, "nav_thin");
+    await run([["159919", 2]]);
+    assertDeepEq(axisDiagnostics(db).dates, [date]);
+    assertEq(navMap(db, date).get("510300"), 1);
+    await run([]);
+    assertDeepEq(calls, [date, date, date], "不请求未发布交易日，补齐后不重复请求");
+  } finally { db.close(); }
+});
+
+test("净值自愈：近期倒序、历史仍按原顺序，重复日期与失败请求共用预算", async () => {
+  const db = openDb(":memory:");
+  const now = Date.parse("2026-12-18T05:00:00Z");
+  const codes = ["510300", "510500", "159919", "159915"];
+  const days = ["2026-12-16", "2026-12-17", "2026-12-16"];
+  try {
+    for (const date of days) {
+      putShares(db, date, Object.fromEntries(codes.map(c => [c, 100])));
+      markDaySource(db, date, "sse");
+    }
+    // 最近一天净值零行，前一天有部分净值。十一个完整历史日决定中位数。
+    for (const d of ["01", "02", "03", "04", "05", "08", "09", "10", "11", "12", "15"]) {
+      putNav(db, codes.map(c => [c, "2026-06-" + d, 1]));
+    }
+    putNav(db, ["2025-01-02", "2026-01-05", "2026-01-06", days[0]].map(d => [codes[0], d, 1]));
+    const calls = [];
+    const fetchNav = async d => {
+      calls.push(d);
+      if (d === days[1]) throw Error("offline");
+      return new Map(codes.map(c => [c, 1]));
+    };
+    await healRecentNav(db, { days, now, maxDays: 0, fetchNav });
+    assertEq(calls.length, 0);
+    const r = await healRecentNav(db, { days, now, maxDays: 3, fetchNav });
+    assertDeepEq(calls, [days[1], days[0], "2026-01-05"]);
+    assertDeepEq(r.failed, [days[1]]);
+    assertDeepEq(r.written, [days[0], "2026-01-05"]);
+    assertEq(navMap(db, "2026-01-06").size, 1);
+    assertEq(axisDiagnostics(db).excluded.find(x => x.date === days[1]).reason, "nav_thin");
+  } finally { db.close(); }
 });
 
 test("数据库种子：独立快照含已提交的 WAL 数据，不含未提交写入", () => {

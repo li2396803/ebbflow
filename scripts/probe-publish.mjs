@@ -2,7 +2,7 @@
 // 每次运行只追加一行，写入 data/publish-log.json（随数据一起提交）。
 import fs from "node:fs";
 import path from "node:path";
-import { fetchSseDay, fetchSzseSnapshot, candidateDates, sourceDiagnostic } from "../lib/sources.mjs";
+import { createSseBatch, fetchSzseSnapshot, candidateDates, sourceDiagnostic } from "../lib/sources.mjs";
 import { projectRoot, isMain } from "../lib/cli.mjs";
 
 const ROOT = projectRoot(import.meta.url);
@@ -19,7 +19,7 @@ function readLog() {
 
 /** @returns {Promise<object>} 本次探测结果 */
 export async function probeOnce(now = new Date(), {
-  enabled = process.env.SZSE !== "0", fetchSse = fetchSseDay, fetchSzse = fetchSzseSnapshot,
+  enabled = process.env.SZSE !== "0", fetchSse = createSseBatch(), fetchSzse = fetchSzseSnapshot,
 } = {}) {
   const bjTime = now.getTime() + 8 * 3600000;
   const today = new Date(bjTime).toISOString().slice(0, 10);

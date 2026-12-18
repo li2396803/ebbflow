@@ -12,6 +12,10 @@ name: Daily data update
 run-name: "Data update · ${{ github.event.schedule || (inputs.watchdog_slot && format('watchdog {0}', inputs.watchdog_slot)) || github.event_name }}"
 
 on:
+  # 显式合入补数请求才触发。生成的数据、站点和普通代码提交均不会触发。
+  push:
+    branches: [master]
+    paths: ["ops/refresh-request.json"]
   schedule:
     # 两家交易所的发布节奏不同（越接近官方口径越好）：
     #   · 上交所：T+1 日 08:00 前后发布当日份额 → 上午 10:17 补全，保留发布缓冲
@@ -40,6 +44,7 @@ permissions:
 # 同一时刻只跑一个更新，避免两个 run 抢同一份缓存/同一次提交
 concurrency:
   group: daily-data-update
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -83,8 +88,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     env:
-      # Tushare Pro token：仓库 Settings → Secrets and variables → Actions 里加同名 secret
-      TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
       # schedule 触发时 inputs 为空，回落到默认 15 天
       LOOKBACK: ${{ inputs.lookback || '15' }}
 
@@ -120,7 +123,7 @@ jobs:
             echo "::error::步骤：① https://tushare.pro 注册并复制 token ② 本仓库 Settings → Secrets and variables → Actions → New repository secret ③ Name 填 TUSHARE_TOKEN，Value 粘贴 token ④ 重新运行本工作流。详见 docs/FORK.md"
             exit 1
           fi
-          echo "TUSHARE_TOKEN 已配置（长度 ${#TUSHARE_TOKEN}）"
+          echo "TUSHARE_TOKEN 已配置"
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
 
@@ -193,19 +196,28 @@ jobs:
       # npm run update 的 CLI 入口固定用默认 15 天，读不到 workflow_dispatch 的 lookback 输入。
       # 失败（含被锁跳过）必须让 job 失败，绝不能"什么都没更新"却继续往下提交。
       - name: 增量更新数据
+        id: exchange_update
         env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          EBBFLOW_RELAY_ORIGIN: ${{ secrets.EBBFLOW_RELAY_ORIGIN }}
+          EBBFLOW_RELAY_TOKEN: ${{ secrets.EBBFLOW_RELAY_TOKEN }}
           # 冷启动（无 DB 缓存）首跑要回补 5 年历史，放宽到两个阶段都够用；日常增量只用 ~15 次
           TUSHARE_RPM: "150"
           TUSHARE_MAX_CALLS_PER_RUN: "4200"
           TUSHARE_DAILY_BUDGET: "6000"
         run: |
           set -o pipefail
-          node --input-type=module -e '
+          # 跨区连接单个地址允许 3.5 秒，JSON 与报表依然共享原有总预算。
+          node --network-family-autoselection-attempt-timeout=3500 --input-type=module -e '
+            import { appendFileSync } from "node:fs";
             import { update } from "./scripts/update.mjs";
             const lookback = Number(process.env.LOOKBACK || 15);
             console.log("lookback =", lookback, "天");
             const r = await update({ lookback });
             console.log("update() →", JSON.stringify(r));
+            if (r?.sources?.sse?.denied || r?.sources?.szse?.attempts?.some(a => [401, 403, 429].includes(a.error?.status))) {
+              appendFileSync(process.env.GITHUB_OUTPUT, "skip_probe=true\n");
+            }
             if (r && r.skipped) {
               console.error("更新被互斥锁跳过（" + r.skipped + "），视为失败");
               process.exit(1);
@@ -278,18 +290,28 @@ jobs:
           git diff --stat
 
       - name: 记录数据发布时间（probe）
+        if: steps.exchange_update.outputs.skip_probe != 'true'
         shell: bash
         continue-on-error: true
-        run: node scripts/probe-publish.mjs
+        run: node --network-family-autoselection-attempt-timeout=3500 scripts/probe-publish.mjs
 
       - name: 份额交叉校验（保持 quality.json 新鲜）
         if: success() && github.ref == 'refs/heads/master'
         continue-on-error: true
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
         run: npm run reconcile -- --days 5 || echo "::warning::交叉校验未通过或不可用，继续提交流程"
 
       - name: 刷新站点的数据质量报告
         if: success() && github.ref == 'refs/heads/master'
         run: SKIP_VITE=1 npm run build
+
+      - name: 校验双口径日期和本次补数目标
+        if: success() && github.ref == 'refs/heads/master'
+        run: |
+          args=()
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then args+=(--requested); fi
+          node scripts/check-publication.mjs "${args[@]}"
 
       # 只提交站点与载荷 JSON。data/etf.db、data/shares/、data/lastrun.json 都在 .gitignore 里。
       # 这里故意写显式文件名而不用 data/*.json：shell 会先把 data/*.json 展开成真实文件名
@@ -326,7 +348,7 @@ jobs:
               continue
             fi
             upstream=$(git rev-parse FETCH_HEAD)
-            if ! git diff --quiet "$GITHUB_SHA" "$upstream" -- web lib scripts server package.json package-lock.json vite.config.mjs data/classification-v2.json data/universe.json; then
+            if ! git diff --quiet "$GITHUB_SHA" "$upstream" -- web lib scripts server package.json package-lock.json vite.config.mjs data/classification-v2.json data/universe.json data/series.json data/szse; then
               echo "::error::流水线运行期间代码已更新，不能提交或发布旧版构建结果"
               exit 1
             fi

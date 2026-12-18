@@ -13,15 +13,21 @@ const offset = 8 * hour;
 
 export function slotFor(time, kind) {
   // 以北京日历命名。02:17、15:17 UTC 均与北京时间同日。
-  if (!["am", "pm"].includes(kind)) throw Error("invalid-slot");
-  const am = kind === "am";
-  const due = Date.parse(day(time + offset) + (am ? "T02:17Z" : "T15:17Z"));
+  if (!["early", "am", "pm"].includes(kind)) throw Error("invalid-slot");
+  const early = kind === "early", am = kind !== "pm";
+  const due = Date.parse(day(time + offset) + (early ? "T01:07Z" : am ? "T02:17Z" : "T15:17Z"));
   const start = time < due ? due - 24 * hour : due;
   const date = day(start);
   const weekday = new Date(start).getUTCDay();
   const open = trading(date);
   if (!weekday || (!am && !open) || time - start >= 8 * hour) throw Error("outside-slot");
-  return { key: date + ":" + kind, start, am, target: am ? previous(date) : date };
+  return { key: date + ":" + kind, start, am, early, target: am ? previous(date) : date };
+}
+
+// 提前检查限定 09:07–10:07，北京 10:17 原生补齐仍保留。常规补偿沿用原窗口。
+export function inWindow(slot, now) {
+  return now >= slot.start + (slot.early ? 0 : 30) * minute &&
+    now <= slot.start + (slot.early ? 60 : 90) * minute;
 }
 
 function timestamp(value) {
@@ -66,18 +72,18 @@ async function publication(now, run, token, request) {
   const [m, last] = await Promise.all(["meta", "lastrun"].map(file =>
     read(pages + file + ".json?t=" + now, token, request)));
   const updated = timestamp(m.updatedAt), built = timestamp(last.at);
-  // updatedAt 为数据库更新时刻。lastrun.at 为 reconcile 后重新构站的时刻。
+  // updatedAt 为数据库更新时刻。lastrun.at 也可能来自后续独立 Pages 重建。
   if (m.initialized !== true || m.repo !== "https://github.com/" + repo ||
       !Number.isSafeInteger(m.range?.days) || m.range.days < 200 ||
       m.range.to !== m.lastTradeDate || last.lastTradeDate !== m.lastTradeDate ||
       !trading(m.lastTradeDate) || m.lastTradeDate > day(now + offset) ||
-      updated < run.created || built < updated || built > run.updated + minute ||
+      updated < run.created || updated > run.updated || built < updated ||
       built > now + minute || now - updated > 72 * hour) throw Error("untrusted-publication");
   return m;
 }
 
 export async function inspect(slot, now, token, request = fetch, ownId = null) {
-  if (now < slot.start + 30 * minute || now > slot.start + 90 * minute) throw Error("expired-slot");
+  if (!inWindow(slot, now)) throw Error("expired-slot");
   const all = await history(now, token, request);
   if (ownId && !all.some(r => String(r.id) === ownId && r.head_branch === "master" &&
       r.event === "workflow_dispatch" && r.status === "in_progress")) throw Error("unknown-current-run");
@@ -86,7 +92,7 @@ export async function inspect(slot, now, token, request = fetch, ownId = null) {
   const runs = others.filter(r => r.head_branch === "master");
   let latest = runs[0];
   if (!latest || latest.conclusion !== "success") return { reason: "no-successful-baseline" };
-  if (latest.updated >= slot.start - 30 * minute) return { reason: "ran-recently" };
+  if (latest.updated >= slot.start - (slot.early ? 60 : 30) * minute) return { reason: "ran-recently" };
   const today = runs.filter(r => day(r.updated) === day(now));
   if (today.some(r => r.conclusion !== "success" || r.run_attempt !== 1 || day(r.created) !== day(now))) {
     return { reason: "uncertain-budget" };
@@ -135,10 +141,21 @@ export async function dispatch(slot, token, request = fetch) {
 // 上午仍缺目标交易日则正常补抓；晚间只要求预取完成。
 export async function coveredByWatchdog(slot, now, token, request = fetch) {
   const runs = await history(now, token, request);
+  const early = slot.am ? slotFor(slot.start, "early") : null;
+  const matches = (r, s) => s && r.display_title === "Data update · watchdog " + s.key && inWindow(s, r.created);
   const run = runs.find(r => r.head_branch === "master" && r.event === "workflow_dispatch" &&
-    r.display_title === "Data update · watchdog " + slot.key && r.status === "completed" &&
-    r.conclusion === "success" && r.created >= slot.start + 30 * minute && r.created <= slot.start + 90 * minute);
+    r.status === "completed" && r.conclusion === "success" && (matches(r, slot) || matches(r, early)));
   if (!run) return false;
   const m = await publication(now, run, token, request);
-  return !slot.am || m.lastTradeDate >= slot.target;
+  if (!slot.am) return true;
+  if (m.lastTradeDate < slot.target) return false;
+  if (!matches(run, early)) return true;
+  // 提前派发后若只用回补源达到了目标日，仍让原生早间任务补验两家交易所。
+  const quality = await read(pages + "quality.json?t=" + now, token, request);
+  const checked = timestamp(quality.generatedAt);
+  const entry = quality.detail?.days?.find(row => row.date === slot.target);
+  return checked >= run.created && checked <= run.updated + minute && quality.summary?.ok === true &&
+    Number.isInteger(entry?.perSource?.sse?.codes) && entry.perSource.sse.codes >= 100 &&
+    Number.isInteger(entry?.perSource?.szse?.codes) && entry.perSource.szse.codes >= 100 &&
+    entry.perSource.szse.validation?.status === "ok";
 }

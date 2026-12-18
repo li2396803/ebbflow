@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fetchSzseSnapshot, fetchSzseHistory, fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
+import { fetchSseDay, createSseBatch, fetchSzseSnapshot, fetchSzseHistory, fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
 import { probeOnce } from "../scripts/probe-publish.mjs";
 
 // Synthetic fixtures mirror the official column names, units and pagination metadata.
-// Every request is injected: these tests never contact SZSE or Tushare.
+// Every request is injected: these tests never contact either exchange or Tushare.
 const DATE = "2026-12-17";
 const json = value => new Response(JSON.stringify(value));
 const historyRow = (fund_code = "158000", current_size = "2,192.58", size_date = DATE) =>
@@ -271,4 +271,73 @@ test("publication probe keeps the original timeout code instead of reporting an 
   });
   assert.equal(result.szse.status, "error");
   assert.equal(result.szse.error.code, "BUDGET_EXCEEDED");
+});
+
+const sseRow = { SEC_CODE: "510300", STAT_DATE: DATE, SEC_NAME: "沪市ETF", TOT_VOL: "1,234.5678" };
+const ssePage = (result, total = result.length) => json({ result, pageHelp: { total } });
+
+test("SSE uses HTTPS and the verified date and count, including a genuine empty day", async () => {
+  const result = await fetchSseDay(DATE, { fetchImpl: async (url, options) => {
+    const u = new URL(url);
+    assert.equal(u.origin, "https://query.sse.com.cn");
+    assert.equal(u.searchParams.get("STAT_DATE"), DATE);
+    assert.equal(new URL(options.headers.Referer).origin, "https://www.sse.com.cn");
+    assert.equal(options.redirect, "manual");
+    return ssePage([sseRow, { ...sseRow, SEC_CODE: "510500", TOT_VOL: 0 }], "2");
+  } });
+  assert.deepEqual(result.shares, { "510300": 1234.5678, "510500": 0 });
+  assert.equal(result.names["510300"], "沪市ETF");
+  assert.equal(result.date, DATE);
+  assert.equal(await fetchSseDay(DATE, { fetchImpl: async () => ssePage([]) }), null);
+});
+
+test("SSE rejects mixed dates, duplicate codes, malformed rows, partial totals and redirects", async () => {
+  for (const [body, code] of [
+    [ssePage([sseRow, { ...sseRow, STAT_DATE: "2026-12-16", SEC_CODE: "510500" }]), "DATE_MISMATCH"],
+    [ssePage([sseRow, sseRow]), "DUPLICATE_CODE"],
+    [ssePage([{ ...sseRow, SEC_CODE: "159915" }]), "INVALID_ROW"],
+    [ssePage([{ ...sseRow, TOT_VOL: "12x" }]), "INVALID_ROW"],
+    [ssePage([sseRow], 2), "PARTIAL_RESPONSE"],
+    [ssePage([], 945), "PARTIAL_RESPONSE"],
+    [json({}), "SCHEMA_CHANGED"],
+    [new Response(null, { status: 302, headers: { location: "http://example.org" } }), "REDIRECT_REJECTED"],
+  ]) {
+    let calls = 0;
+    await assert.rejects(fetchSseDay(DATE, { fetchImpl: async () => { calls++; return body; } }), { code });
+    assert.equal(calls, 1);
+  }
+});
+
+test("HTTP denials stop the SSE batch and the SZSE metadata retries", async () => {
+  for (const status of [401, 403, 429]) {
+    let count = 0;
+    const denied = async () => { count++; return new Response(null, { status }); };
+    const read = createSseBatch(denied);
+    for (const date of [DATE, "2026-12-16"]) {
+      await assert.rejects(read(date), error => error.details.status === status);
+    }
+    assert.equal(count, 1);
+    await assert.rejects(fetchSzseHistoryMetadata(DATE, { fetchImpl: denied }), error => error.details.status === status);
+    assert.equal(count, 2);
+  }
+});
+
+test("one transient reset allows one metadata retry, repeated SSE errors stop after two attempts", async () => {
+  const reset = () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNRESET" } }); };
+  let count = 0;
+  const result = await fetchSzseHistoryMetadata(DATE, { fetchImpl: async () => ++count === 1 ? reset() : page([historyRow()]) });
+  assert.equal(result.recordCount, 1);
+  assert.equal(count, 2);
+  count = 0;
+  await assert.rejects(fetchSseDay(DATE, { fetchImpl: async () => { count++; reset(); } }), { code: "NETWORK_ERROR" });
+  assert.equal(count, 2);
+});
+
+test("SSE request budget aborts a stalled request without another attempt", async () => {
+  let count = 0;
+  await assert.rejects(fetchSseDay(DATE, { budgetMs: 30, fetchImpl: async (_, { signal }) => {
+    count++;
+    return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  } }), { code: "BUDGET_EXCEEDED" });
+  assert.equal(count, 1);
 });

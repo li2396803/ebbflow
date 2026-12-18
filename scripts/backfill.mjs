@@ -15,7 +15,7 @@
 import { openDb, putShares, allDates, dbStats, metaSet, metaGet, recordRun } from "../lib/db.mjs";
 import { etfCodes, ingestTushareNav } from "../lib/pipeline.mjs";
 import { bindBudget, callStats } from "../lib/tushare.mjs";
-import { fetchSseDay, candidateDates, mapLimit as mapLimitSse } from "../lib/sources.mjs";
+import { createSseBatch, candidateDates, mapLimit as mapLimitSse } from "../lib/sources.mjs";
 import { shareHistory, mapLimit as mapLimitTs } from "../lib/tushare.mjs";
 import { coverageReport, coverageLine, validateSeries } from "../lib/validate.mjs";
 import { isMain } from "../lib/cli.mjs";
@@ -186,6 +186,7 @@ export async function backfillSse(db, { from, to, limit = 0, dryRun = false, con
     return stats;
   }
   let n = 0;
+  const fetchSseDay = createSseBatch();
   const results = await mapLimitSse(picked, Math.min(concurrency, Math.max(1, picked.length)), async (d) => {
     n++;
     const r = await fetchSseDay(d); // 源模块内含重试；抛错会被 mapLimit 收进 {error}

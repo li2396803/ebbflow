@@ -19,7 +19,8 @@ permissions:
   id-token: write
 
 concurrency:
-  group: pages
+  group: daily-data-update
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -79,11 +80,7 @@ jobs:
       - name: 核对部署数据是否有双口径且没有回退到旧交易日
         id: deployable
         run: |
-          if node -e '
-            const meta = require("./site/data/meta.json");
-            const snapshot = require("./data/series.json");
-            if (meta.taxonomy !== "v2" || !meta.lastTradeDate || meta.lastTradeDate < snapshot.dates.at(-1)) process.exit(1);
-            '; then
+          if node scripts/check-publication.mjs; then
             echo "ok=true" >> "$GITHUB_OUTPUT"
           else
             echo "ok=false" >> "$GITHUB_OUTPUT"

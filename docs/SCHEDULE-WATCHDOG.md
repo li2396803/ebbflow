@@ -1,6 +1,6 @@
 # 更新调度和独立补偿
 
-当前配置未部署，两个触发开关默认关闭。合并工作流只会将北京时间周一至周五的晚间预取从 23:00 移到 23:17，保留周一至周六的 10:17 早间补抓，每周仍有 11 个时点。手动更新保留原来的 `lookback`，新增的 `watchdog_slot` 请留空。
+仓库配置默认关闭提前探测、外部派发和公网中转。GitHub Actions 仍按北京时间周一至周五 23:17 预取、周一至周六 10:17 补齐，每周共 11 个时点。手动更新保留原来的 `lookback`，新增的 `watchdog_slot` 请留空。
 
 ## 为什么保留两轮
 
@@ -12,24 +12,38 @@
 
 | 北京时间 | 原生调度 | 独立检查 | 允许补偿的情形 |
 | --- | --- | --- | --- |
+| 周一至周六上午 | 10:17 | 09:07、09:27、09:47 | 启用提前检查后，前一交易日的沪深官方数据已到，站点仍差一天 |
 | 周一至周六上午 | 10:17 | 10:47 | 仍缺上一交易日，且本轮没有执行 |
 | 周一至周五晚间 | 23:17 | 23:47 | 当天是交易日，未预取且尚未发布当天数据 |
 
-独立补偿适用于原生任务迟迟未创建的情况。若已有任务成功但数据暂未齐全，等待后续正常补数。若运行失败、需要多日回补、发布信号不明或预算无法核实，保留原生调度并检查日志。外部触发也会受 GitHub 服务和运行器可用性影响。
+提前检查先看最新成功任务、站点日期、缓存和运行状态。条件满足后向上交所 HTTPS 接口请求上一个交易日的 100 条份额，再取深交所同日 ETF 历史规模首页和 XLSX。上交所返回的数据日、代码、数值和样本量须符合预期，深交所须有正确报告、目标日期、分页、单位及 XLSX 文件类型和 ZIP 文件头。单请求最多 5 秒，拒绝重定向。任何一项不可用都不会提前派发。`09:00` 是本项目为 T+1 早间更新预留的等待值。实际发布时间因交易所而异。
+
+提前检查仅判断数据是否可取。完整报表仍由 Actions 默认直连交易所，逐行验证日期和代码、核对官方总数及首页份额，经过现有覆盖、净值和审计判定后再发布。提前成功后，10:17 原生任务只在目标日、对应构建和质量报告均匹配，沪深各不少于 100 条且深市校验状态为 `ok` 时跳过。其余情况保留正常补齐。晚间不因暂定数据额外提前派发。若运行失败、需要多日回补、发布信号不明或预算无法核实，保留原生调度并检查日志。外部触发也会受 GitHub 服务和运行器可用性影响。
 
 ## 判定依据与边界
 
 - [交易日历](../ops/watchdog/calendar.mjs) 按[上交所 2026 年休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)维护，当前有效期截至 **2026-12-31**。每年按新公告在 `closed` 补充全部闭区间，再延长 `through`，保留原年以跨年回查。遇临时休市也需同步更新。超出区间或回查不到前交易日时停止补偿。周末调休仍按休市处理。
-- `site/data/` 在 Git 中被忽略。读取 Pages 的 [meta.json](https://li2396803.github.io/ebbflow/data/meta.json) 与 [lastrun.json](https://li2396803.github.io/ebbflow/data/lastrun.json)，核对项目、初始化状态、`range.to`、`lastTradeDate`、`updatedAt` 和 `at`。时间需与成功运行对应。#78 的工件中这两个时间分别为 19:38:05 和 19:39:39 UTC。最新交易日来自现有数据管道，补偿不会放宽入轴标准。
-- 检查最近 72 小时的 `update.yml` 记录，超过 100 条、历史缺失、主分支最近一次失败或一小时内已结束任务时不发起补偿。额外按五种未完成状态检查各分支更早的排队、运行或等待审批任务。Worker 只读状态，不读取 Tushare 凭据或数据库内容。
-- 同一北京日期和时段，Cloudflare SQLite Durable Object 在 POST 前以唯一键持久占位。即使 GitHub 超时或返回错误，仍保留占位，不自动重发。只向本仓库的 `update.yml` 发送 `ref=master`、`lookback=15` 和 `watchdog_slot=YYYY-MM-DD:am` 或 `:pm`。
-- 进入原有 `daily-data-update` 串行队列后再次核查。仅允许首次尝试，超过原定时点 90 分钟则停止补偿。原生 cron 迟到时，只有同一时段的补偿成功且发布信息与之匹配才跳过，早间还须达到目标交易日。原生路径遇读取故障仍正常执行。并发查询与 GitHub 接收请求之间仍可能有极短竞态，串行复查用于阻止重复抓取。
+- `site/data/` 在 Git 中被忽略。读取 Pages 的 [meta.json](https://li2396803.github.io/ebbflow/data/meta.json) 与 [lastrun.json](https://li2396803.github.io/ebbflow/data/lastrun.json)，核对项目、初始化状态、`range.to`、`lastTradeDate`、`updatedAt` 和 `at`。数据库更新时间必须落在实际成功更新任务内。构站时间不能早于数据库更新时间或超出当前时钟容差，允许同库后续独立 Pages 重建。#78 的工件中这两个时间分别为 19:38:05 和 19:39:39 UTC。最新交易日来自现有数据管道，补偿不会放宽入轴标准。
+- 检查最近 72 小时的 `update.yml` 记录，超过 100 条、历史缺失、主分支最近一次失败或近期已结束任务时不发起补偿。额外按五种未完成状态检查各分支更早的排队、运行或等待审批任务。Worker 只读状态，不读取 Tushare 凭据或数据库内容。
+- 同一北京日期和时段，Cloudflare SQLite Durable Object 在 POST 前以唯一键持久占位。即使 GitHub 超时或返回错误，仍保留占位，不自动重发。只向本仓库的 `update.yml` 发送 `ref=master`、`lookback=15` 和 `watchdog_slot=YYYY-MM-DD:early`、`:am` 或 `:pm`。提前探测与 10:47 补偿共用 `:am` 占位。
+- 进入原有 `daily-data-update` 串行队列后再次核查。仅允许首次尝试。提前触发仅在北京时间 09:07–10:07 内启动抓取，原有补偿仅在原定时点后 30–90 分钟内启动。原生 cron 迟到时，只有同一时段的补偿成功且发布信息与之匹配才跳过，早间还须达到目标交易日。原生路径遇读取故障仍正常执行。并发查询与 GitHub 接收请求之间仍可能有极短竞态，串行复查用于阻止重复抓取。
 - 只接受与上次实际成功更新对应的缓存键、库内更新时间及 `historyComplete`，拒绝种子库或空库启动。按 `lib/tushare.mjs` 的 **UTC** 日计数检查剩余额度。更新仍限 150 次/分钟、4,200 次/轮和 6,000 次/日。独立进程 `reconcile` 未绑定 SQLite 计数，按每轮上限 800 预留，要求 `已用 + 4200 + 800 × (当日已完成轮数 + 1) ≤ 6000`。当日失败、重跑、跨 UTC 日或计数异常均不自动补偿。此估算仅覆盖本工作流，无法核算其他程序共用凭据的用量。
 
 ## 验证、部署与回滚
 
-1. 在仓库根目录用 Node 22.5 或更新版本运行 `node --test tests/watchdog.test.mjs`。测试在本地模拟 GitHub 和 Pages，用临时 SQLite 验证唯一占位、预算与缓存。CI 在 Ubuntu 单独执行。可在 `ops/watchdog/` 运行 `wrangler deploy --dry-run` 检查打包。
-2. 经审核后再部署。先确保主分支含本版工作流。用 Wrangler 登录选定的 Cloudflare 账号，在 `ops/watchdog/` 下保留 `DISPATCH_ENABLED = "false"`，执行 `wrangler deploy`。如需读取私有状态，用 `wrangler secret put GITHUB_TOKEN` 录入仅限本仓库且只有 Actions 读取权限的令牌。不要把令牌写进文件或命令行。配置没有公开 HTTP 入口。
-3. 通过 `wrangler tail` 核对 10:47 和 23:47 的结果。建议观察 7–14 天，对照任务创建、首任务启动、最新交易日与部署时间。仅 `would-dispatch` 表示外部检查认为可补偿，实际消耗仍由 Actions 中的缓存和预算守卫判定。先解决日历、网络、缓存或历史记录异常再启用。
-4. 获得上线授权后，在仓库 Actions Variables 设置 `EBBFLOW_WATCHDOG_ENABLED=true`，用相同 secret 命令换为仅限本仓库且只有 Actions 读写权限的令牌。将本地 Wrangler 配置的 `DISPATCH_ENABLED` 改成字符串 `"true"` 再部署，不提交启用配置。按[GitHub 调度接口](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)核对日志，`dispatched` 只表示请求已被接受。
-5. 回滚时先删除仓库变量或设为 `false`，再以默认配置部署并撤销写入令牌。检查正在执行的任务，开关不追溯取消已经开始抓数的任务。保留 SQLite 占位。若仅需恢复原始时刻，再单独回退晚间 cron。人工补数始终使用普通手动入口。
+1. 在仓库根目录使用 Node 22.5 或更新版本执行 `npm ci` 和 `node --test tests/watchdog.test.mjs`。离线测试以 SQLite 模拟占位、缓存、限流，使用真实深交所历史样本和模拟沪市数据。测试通过不代表目标 Cloudflare 账户已连通交易所。
+2. 确认主分支含配套的 `update.yml` 和 `preflight.mjs`。在 `ops/watchdog/` 用已登录目标账号的 Wrangler 执行 `wrangler deploy --dry-run` 和 `wrangler deploy`。保留 `workers_dev=false` 和 `preview_urls=false`，定时器不需要公开网址。使用 [Wrangler 配置](https://developers.cloudflare.com/workers/wrangler/configuration/) 中的 SQLite Durable Object `Slots`、绑定 `SLOTS`、迁移 `v1` 和[三条 UTC 触发器](https://developers.cloudflare.com/workers/configuration/cron-triggers/)。单独上传模块文件也必须设置这些绑定与定时器。
+3. 先保持 `DISPATCH_ENABLED="false"`，按需用 `wrangler secret put GITHUB_TOKEN` 设置仅限本仓库的 Actions 读取令牌。将 `EARLY_ENABLED` 设为字符串 `"true"` 后重新部署，使用 `wrangler tail` 核对早间结果。`exchange-pending` 表示交易所资料尚不可确认，`would-dispatch` 表示只读检查通过。Worker 不需要 Tushare 密钥。
+4. 开启自动补偿时，在仓库 Actions Variables 设置 `EBBFLOW_WATCHDOG_ENABLED=true`，把 Worker 的 `GITHUB_TOKEN` 换为仅限本仓库的 Actions 读写令牌。将本地 Wrangler 配置的 `DISPATCH_ENABLED` 改为字符串 `"true"` 再部署，启用值和令牌都不提交。按[GitHub 调度接口](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event)核对日志，`dispatched` 仅表示请求已被接受。确认 Actions 的预检、缓存与预算校验、数据更新和 Pages 发布均成功。
+5. 只停提前探测时将 `EARLY_ENABLED` 改回 `"false"` 再部署。停全部派发时先取消仓库开关，再以默认配置部署并撤销写入令牌。开关不追溯取消正在抓取的任务。保留 SQLite 占位。
+
+## 可选的深交所只读中转
+
+保持 Actions 直连是默认选择。若未来明确启用中转，才需要以下两项配置。
+
+- Worker 使用 `workers_dev=true`，保留名称 `ebbflow-watchdog` 和 SQLite 绑定。用 `wrangler secret put EBBFLOW_RELAY_TOKEN` 设置独立的 32 字节随机密钥，编码为 64 个小写十六进制字符。不要复用 GitHub 或数据服务令牌。
+- 仓库 Actions Secrets 存入同名密钥和 `EBBFLOW_RELAY_ORIGIN`，后者须为 `https://ebbflow-watchdog.<账户子域>.workers.dev`，无端口、路径、查询参数或末尾斜杠。
+
+工作流仅向“增量更新数据”步骤传入这些可选参数。两项均为空时默认直连。
+
+只支持带 `Authorization: Bearer <密钥>` 的 `GET /v1/szse/YYYY-MM-DD/metadata.json` 和同日期的 `report.xlsx`。仅限最近 14 个自然日内且已过 T+1 北京时间 09:00 的已知交易日。公网请求不能指定上游地址或附加参数，也不能发起工作流。拒绝跳转。每个日期和文件五分钟内最多向交易所请求一次，所有文件与内部探测合计每小时最多 30 次。交易所返回 401、403、429 会暂停该交易所一小时。文件响应保留真实抓取时间，客户端仍复核原始报表。配置错误、中转不可用或上游明确拒绝时，不切换出口重试。移除两项凭据、关闭公网路由即可回到默认直连。

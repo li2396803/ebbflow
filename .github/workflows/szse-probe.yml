@@ -29,22 +29,22 @@ jobs:
         with:
           node-version: "22"
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: One bounded official XLSX request (no database writes)
+      - name: Check official metadata and XLSX within the production budget
         id: probe
         continue-on-error: true
         env:
           PROBE_DATE: ${{ inputs.date }}
         run: |
-          args=(--output .run/szse-probe)
+          args=(--verified --output .run/szse-probe)
           if [ -n "$PROBE_DATE" ]; then args+=(--date "$PROBE_DATE"); fi
-          node scripts/probe-szse-report.mjs "${args[@]}"
+          node --network-family-autoselection-attempt-timeout=3500 scripts/probe-szse-report.mjs "${args[@]}"
       - name: Record actual source availability
         if: always()
         run: |
           test -s .run/szse-probe/result.json
           node -e '
             const r = require("./.run/szse-probe/result.json");
-            const label = r.status === "ok" ? "下载成功，尚需核对同日官方总数" : "下载不可用";
+            const label = r.status === "ok" ? "官方首页、总数和全量报表一致" : "下载不可用";
             if (r.status !== "ok") console.log("::warning::深交所下载不可用，请查看诊断文件，归档与实时下载分别验收");
             console.log("## 深交所直连 · " + label);
             console.log("请求日期", r.requestedDate, "，行数", r.count, "，耗时", r.elapsedMs, "ms");

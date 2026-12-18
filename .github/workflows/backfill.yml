@@ -7,7 +7,7 @@ on:
         required: false
         default: "0"
 permissions: { contents: write }
-concurrency: { group: backfill, cancel-in-progress: false }
+concurrency: { group: daily-data-update, queue: max, cancel-in-progress: false }
 jobs:
   backfill:
     runs-on: ubuntu-latest
@@ -47,6 +47,7 @@ jobs:
             console.log("rebuild done");
           '
           npm run build
+      - run: node scripts/check-publication.mjs
       - name: 提交数据
         run: |
           git config user.name "ebbflow-bot"
