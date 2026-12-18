@@ -1,7 +1,7 @@
 name: Production data replay
 on:
   pull_request:
-    paths: ["ops/refresh-request.json", "lib/market.mjs", "lib/pipeline.mjs", "scripts/nav-gaps.mjs", ".github/workflows/publication-replay.yml"]
+    paths: ["ops/refresh-request.json", "lib/qdii-nav.mjs", "lib/liquidation.mjs", "lib/market.mjs", "lib/pipeline.mjs", "scripts/nav-gaps.mjs", ".github/workflows/publication-replay.yml"]
   workflow_dispatch:
 
 permissions:

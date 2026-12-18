@@ -222,6 +222,7 @@ export function renderOverview(app) {
       `<span class="vh-optional">${esc(meta.title || "ETF 细分行业资金流向")}</span>`,
       `<span class="chip chip--line">${daily ? "份额" : "数据"}截至 ${esc(meta.lastTradeDate || "—")}</span>`,
       exchanges.length && !(app.market?.asOf === r?.to && app.market?.total?.scale?.at(-1) == null) ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
+      coverage?.qdiiNav > 0 ? `<span class="chip chip--line" title="按历史单位净值逐日核对。主源更新后会自动复核。">天天基金 · ${esc(coverage.qdiiNav)} 只 QDII 净值</span>` : "",
       meta.pendingNav?.length ? `<span class="chip chip--warn" title="${esc(meta.pendingNav.join("、"))}">净值待补 · ${esc(meta.pendingNav.length)} 个小类</span>` : "",
       `<span class="chip chip--line">${esc(rangeText(app))}</span>`,
       meta.counts ? `<span class="chip chip--line vh-optional">${meta.counts.subs} 小类 / ${meta.counts.etfs} 只 ETF</span>` : "",
@@ -458,7 +459,9 @@ function renderMarketBlock(app) {
   if (note) {
     const gaps = ms.dates.filter((_, i) => picks.series[i] == null);
     const recent = gaps.length ? `区间内 ${gaps.length} 天规模暂缺${gaps.length > 3 ? "，最近 3 天" : ""}（${gaps.slice(-3).join("、")}）。` : "";
-    note.textContent = [recent, mkt.note].filter(Boolean).join(" ");
+    const retired = mkt.liquidation;
+    const history = retired && end >= retired.from && ms.dates[0] <= retired.through ? retired.note : "";
+    note.textContent = [recent, mkt.note, history].filter(Boolean).join(" ");
   }
   renderTypeBars(app, mkt);
 }
