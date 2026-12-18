@@ -13,7 +13,7 @@
     "build": "node scripts/build.mjs",
     "backfill": "node scripts/backfill.mjs",
     "reconcile": "node scripts/reconcile.mjs",
-    "test": "node tests/runner.mjs",
+    "test": "node tests/runner.mjs && node --test tests/szse-regression.test.mjs",
     "verify:origin": "node scripts/verify-origin.mjs",
     "lint": "node scripts/lint.mjs",
     "classify": "node scripts/classify.mjs --v2",
