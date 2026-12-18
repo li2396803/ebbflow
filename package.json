@@ -14,7 +14,7 @@
     "backfill": "node scripts/backfill.mjs",
     "reconcile": "node scripts/reconcile.mjs",
     "test": "node tests/runner.mjs && npm run test:szse",
-    "test:szse": "node --test tests/szse-regression.test.mjs tests/szse-report.test.mjs tests/szse-recovery.test.mjs tests/szse-publish.test.mjs",
+    "test:szse": "node --test tests/szse-regression.test.mjs tests/szse-report.test.mjs tests/szse-recovery.test.mjs tests/szse-publish.test.mjs tests/szse-evidence.test.mjs",
     "verify:origin": "node scripts/verify-origin.mjs",
     "lint": "node scripts/lint.mjs",
     "classify": "node scripts/classify.mjs --v2",
@@ -26,6 +26,7 @@
     "audit": "node scripts/audit-data.mjs",
     "repair": "node scripts/repair-generated.mjs",
     "szse": "node scripts/szse-publish.mjs",
+    "szse:collect": "node scripts/collect-szse.mjs",
     "szse:probe": "node scripts/probe-szse-report.mjs"
   },
   "devDependencies": {

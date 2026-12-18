@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fetchSzseSnapshot, fetchSzseHistory, fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
+import { probeOnce } from "../scripts/probe-publish.mjs";
 
 // Synthetic fixtures mirror the official column names, units and pagination metadata.
 // Every request is injected: these tests never contact SZSE or Tushare.
@@ -240,4 +241,34 @@ test("the budget also cancels a stalled response body", async () => {
     }, { once: true })),
   }) }), { code: "BUDGET_EXCEEDED" });
   assert.equal(bodyAborted, true);
+});
+
+test("official metadata rejects redirects without following or retrying", async () => {
+  let calls = 0;
+  await assert.rejects(fetchSzseHistoryMetadata(DATE, { fetchImpl: async (_, init) => {
+    calls++;
+    assert.equal(init.redirect, "manual");
+    return new Response(null, { status: 302, headers: { location: "https://example.org/" } });
+  } }), { code: "REDIRECT_REJECTED" });
+  assert.equal(calls, 1);
+});
+
+test("publication probe observes the Beijing date and SZSE=0 without touching SZSE", async () => {
+  let calls = 0;
+  const result = await probeOnce(new Date("2026-12-17T19:35:00Z"), {
+    enabled: false, fetchSse: async () => null, fetchSzse: async () => { calls++; },
+  });
+  assert.equal(calls, 0);
+  assert.equal(result.szse.status, "skipped");
+  assert.equal(result.szse.code, "DISABLED");
+  assert.equal(Object.keys(result.sse).at(-1), "2026-12-18");
+});
+
+test("publication probe keeps the original timeout code instead of reporting an empty day", async () => {
+  const result = await probeOnce(new Date("2026-12-18T02:30:00Z"), {
+    enabled: true, fetchSse: async () => null,
+    fetchSzse: async () => { throw Object.assign(new Error("timeout"), { code: "BUDGET_EXCEEDED" }); },
+  });
+  assert.equal(result.szse.status, "error");
+  assert.equal(result.szse.error.code, "BUDGET_EXCEEDED");
 });

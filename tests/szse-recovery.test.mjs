@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { openDb, putShares, markDaySource, shareRows, daySources } from "../lib/db.mjs";
+import { openDb, putShares, markDaySource, shareRows, daySources, axisDiagnostics, metaGet } from "../lib/db.mjs";
 import { recoverSzseOfficial, writeVerifiedSzseFeed, fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
 
 const dates = ["2026-12-10", "2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16"];
@@ -146,7 +146,8 @@ test("official metadata count is passed to XLSX with only the remaining shared b
     fetchMetadata: async (date, options) => {
       assert.equal(options.budgetMs, 12000);
       elapsed += 3000;
-      return { date, recordCount: 105 };
+      return { date, recordCount: 105, unit: "wan_shares",
+        rows: [{ size_date: date, fund_code: "159000", current_size: "100.00" }] };
     },
     fetchReport: async (date, options) => {
       assert.equal(options.budgetMs, 9000);
@@ -210,9 +211,99 @@ test("a file captured before T+1 morning is not accepted later just because it i
 
 test("an older local file cannot overwrite a more recently verified online correction", withDb(async (db) => {
   seed(db, [dates[0]]);
-  const newer = { ...feed(dates[0], shares(105, 200)), fetchedAt: "2026-12-18T05:00:00Z" };
+  const newer = { ...feed(dates[0], shares(105, 200)), fetchedAt: "2026-12-18T04:05:00Z" };
   assert.equal(writeVerifiedSzseFeed(db, dates[0], newer).ok, true);
   const result = await recover(db, { enabled: false, feeds: new Map([[dates[0], feed(dates[0])]]) });
   assert.equal(result.attempts[0].code, "OLDER_FEED");
   assert.equal(shareRows(db, dates[0]).find((row) => row.code === "159000").wan, 200);
 }));
+
+test("an SSE-confirmed sz_low day can recover without weakening the trading axis", withDb(async db => {
+  const missing = "2026-12-17";
+  seed(db, [...dates, missing, "2026-12-18"]);
+  db.prepare("DELETE FROM share WHERE date=? AND src='ts'").run(missing);
+  assert.equal(axisDiagnostics(db).excluded.find(x => x.date === missing).reason, "sz_low");
+  const result = await recover(db, { fetchReport: async d => feed(d) });
+  assert.deepEqual(result.targetDates, [missing, ...dates.slice(1).reverse()]);
+  assert.ok(axisDiagnostics(db).dates.includes(missing));
+}));
+
+test("an SSE-confirmed nav_thin date gets shares but never bypasses the NAV gate", withDb(async db => {
+  seed(db, [dates[0]]);
+  db.exec("INSERT INTO nav VALUES ('510300','2026-12-10', 1)");
+  const result = await recover(db, { fetchReport: async d => feed(d) });
+  assert.deepEqual(result.applied, [dates[0]]);
+  assert.equal(axisDiagnostics(db).excluded[0].reason, "nav_thin");
+  assert.equal(axisDiagnostics(db).dates.length, 0);
+}));
+
+for (const target of ["dayinfo", "meta"]) {
+  test("failure writing " + target + " rolls back all shares, flags and metadata", withDb(async db => {
+    const d = dates[0];
+    seed(db, [d]);
+    const before = shareRows(db, d);
+    const trigger = target === "dayinfo" ? "UPDATE OF has_szse ON dayinfo" : "INSERT ON meta";
+    db.exec("CREATE TRIGGER fail_import BEFORE " + trigger + " BEGIN SELECT RAISE(ABORT, 'simulated failure'); END;");
+    const result = await recover(db, { fetchReport: async () => feed(d, shares(105, 200)) });
+    assert.equal(result.attempts[0].status, "error");
+    assert.deepEqual(result.applied, []);
+    assert.deepEqual(shareRows(db, d), before);
+    assert.deepEqual(daySources(db, d), { sse: true, szse: false, ts: true });
+    assert.equal(metaGet(db, "szse.verified:" + d, null), null);
+    assert.equal(db.isTransaction, false);
+  }));
+}
+
+test("future timestamps cannot pin an archive ahead of subsequent genuine updates", withDb(async db => {
+  const date = dates[0];
+  const options = { wallNow: () => Date.parse("2026-12-18T05:00:00Z") };
+  const bogus = { ...feed(date), fetchedAt: "2099-01-01T00:00:00Z" };
+  assert.equal(writeVerifiedSzseFeed(db, date, bogus, options).code, "FUTURE_TIMESTAMP");
+  assert.equal(writeVerifiedSzseFeed(db, date, feed(date), options).ok, true);
+}));
+
+test("verified official names fill gaps without replacing existing names or inventing listing dates", withDb(async db => {
+  const d = dates[0];
+  db.exec("INSERT INTO fund(code, name) VALUES ('159000','Existing ETF')");
+  const names = { "159000": "Ignored ETF", "159001": "New ETF", "159995": "Foreign ETF" };
+  await recover(db, { enabled: false, feeds: new Map([[d, { ...feed(d), names }]]) });
+  const rows = db.prepare("SELECT code,name,list_date FROM fund ORDER BY code").all();
+  assert.deepEqual(rows.map(r => Object.values(r)), [["159000", "Existing ETF", null], ["159001", "New ETF", null]]);
+}));
+
+test("official first page is checked even when the XLSX count matches", async () => {
+  const date = dates[0];
+  await assert.rejects(fetchVerifiedSzseReport(date, {
+    fetchMetadata: async () => ({ date, recordCount: 105, unit: "wan_shares",
+      rows: [{ size_date: date, fund_code: "159000", current_size: "999.00" }] }),
+    fetchReport: async () => feed(date),
+  }), { code: "METADATA_MISMATCH" });
+});
+
+test("quality separates live SZSE overlap, one-sided coverage and availability from Shanghai", async t => {
+  const { mkdtempSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { reconcile } = await import("../scripts/reconcile.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "szse-quality-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const dbFile = join(dir, "test.db");
+  const db = openDb(dbFile);
+  try {
+    for (const date of dates.slice(0, 3)) {
+      putShares(db, date, { "510300": { wan: 100, src: "sse" } });
+      markDaySource(db, date, "sse");
+      if (date !== dates[0]) {
+        putShares(db, date, { "159915": { wan: 101, src: "szse" }, "159919": { wan: 102, src: "szse" } });
+        markDaySource(db, date, "szse");
+      }
+    }
+  } finally { db.close(); }
+  const { quality } = await reconcile({ days: 3, quiet: true, write: false }, {
+    dbFile, fetchShares: async d => new Map([["510300", 100], ["159915", 101], ...(d === dates[2] ? [["159919", 102]] : [])]),
+  });
+  assert.deepEqual(quality.days.map(d => d.perSource.szse.validation.status), ["unavailable", "incomplete", "ok"]);
+  assert.deepEqual(quality.summary.szse, {
+    completeDays: 1, comparableDays: 2, both: 3, identical: 3, gt1: 0, onlyExchange: 1, onlyTs: 1,
+  });
+});

@@ -223,7 +223,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   // SZSE=0 只关闭在线访问，已验真的本地数据仍可消费。全部在线请求共享一次预算。
   try {
     const feeds = await loadVerifiedSzseFeeds(10, {
-      from, to: end,
+      from, to: end, requireOfficialMetadata: true,
       onDiagnostic: (entry) => szseAttempts.push({ kind: "local-file", ...entry }),
     });
     const recovered = await recoverSzseOfficial(db, {

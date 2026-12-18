@@ -18,16 +18,19 @@ function readLog() {
 }
 
 /** @returns {Promise<object>} 本次探测结果 */
-export async function probeOnce(now = new Date()) {
-  const today = now.toISOString().slice(0, 10);
+export async function probeOnce(now = new Date(), {
+  enabled = process.env.SZSE !== "0", fetchSse = fetchSseDay, fetchSzse = fetchSzseSnapshot,
+} = {}) {
+  const bjTime = now.getTime() + 8 * 3600000;
+  const today = new Date(bjTime).toISOString().slice(0, 10);
   const days = candidateDates(
-    new Date(now.getTime() - 6 * 86400000).toISOString().slice(0, 10),
+    new Date(bjTime - 6 * 86400000).toISOString().slice(0, 10),
     today
   );
   const sse = {};
   for (const d of days) {
     try {
-      const r = await fetchSseDay(d);
+      const r = await fetchSse(d);
       sse[d] = r ? Object.keys(r.shares).length : 0;
     } catch {
       sse[d] = -1;
@@ -35,8 +38,10 @@ export async function probeOnce(now = new Date()) {
   }
   const started = Date.now();
   let szse = { date: null, count: 0 };
-  try {
-    const z = await fetchSzseSnapshot();
+  if (!enabled) {
+    szse = { date: null, count: 0, status: "skipped", code: "DISABLED" };
+  } else try {
+    const z = await fetchSzse();
     const count = Object.keys(z.shares).length;
     szse = { date: z.date, count, status: count ? "ok" : "empty", elapsedMs: Date.now() - started };
   } catch (e) {
@@ -53,7 +58,7 @@ if (isMain(import.meta.url)) {
   // 只保留最近 400 条，避免文件无限增长
   if (log.probes.length > 400) log.probes = log.probes.slice(-400);
   fs.writeFileSync(LOG, JSON.stringify(log) + "\n");
-  console.log("已记录：", entry.at, "| 深交所报告日", entry.szse.date, entry.szse.count, "只");
+  console.log("已记录：", entry.at, "| 深交所快照", JSON.stringify(entry.szse));
   const days = Object.keys(entry.sse);
   console.log("上交所可用天数：", days.map((d) => `${d.slice(5)}=${entry.sse[d]}`).join(" "));
 }

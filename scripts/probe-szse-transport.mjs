@@ -34,7 +34,6 @@ try {
       "--user-agent", "Ebbflow-source-diagnostic/1.0",
       "--referer", "https://www.szse.cn/market/fund/volume/etf/index.html",
       "--header", "Accept: application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "--dump-header", path.join(dir, "curl-headers.txt"),
       "--output", file, "--write-out", "%{json}", endpointUrl,
     ], { timeout: 18000, maxBuffer: 32768 });
     stdout = call.stdout;

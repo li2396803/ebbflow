@@ -14,7 +14,7 @@ export async function verifySzseRecovery({
   const requested = dates || JSON.parse(fs.readFileSync(path.join(ROOT, "data", "quality.json"), "utf8")).days.map((d) => d.date);
   const diagnostics = [];
   const official = feeds || await loadVerifiedSzseFeeds(10, {
-    from: requested[0], to: requested.at(-1), onDiagnostic: (entry) => diagnostics.push(entry),
+    from: requested[0], to: requested.at(-1), requireOfficialMetadata: true, onDiagnostic: (entry) => diagnostics.push(entry),
   });
   const report = {
     generatedAt: new Date().toISOString(), status: "unavailable",
@@ -54,7 +54,8 @@ export async function verifySzseRecovery({
     }
   }
   report.status = report.days.some((d) => d.status === "differences") ? "differences" :
-    report.days.length === requested.length && requested.length > 0 && report.days.every((d) => d.status === "ok") ? "ok" : "unavailable";
+    !requested.length || report.days.some((d) => d.status === "unavailable") ? "unavailable" :
+    report.days.some((d) => d.status === "incomplete") ? "incomplete" : "ok";
   return report;
 }
 
@@ -65,6 +66,7 @@ if (isMain(import.meta.url)) {
   const report = await verifySzseRecovery();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(report, null, 2) + "\n");
-  console.log(JSON.stringify({ status: report.status, reason: report.reason, summary: report.summary, days: report.days.map((d) => ({ date: d.date, status: d.status, reason: d.reason, officialCount: d.officialCount, tushareCount: d.tushareCount, stats: d.stats, onlyOfficialCodes: d.onlyOfficialCodes, onlyTushareCodes: d.onlyTushareCodes })) }, null, 2));
+  console.log(JSON.stringify({ status: report.status, reason: report.reason, summary: report.summary,
+    days: report.days.map(({ differences, ...day }) => day) }, null, 2));
   process.exitCode = report.status === "ok" ? 0 : report.status === "differences" ? 1 : 2;
 }

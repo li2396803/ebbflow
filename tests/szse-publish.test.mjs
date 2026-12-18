@@ -103,7 +103,7 @@ test("one matching Tushare row cannot validate an otherwise incomplete day", asy
     dates: [DATE], feeds: new Map([[DATE, { date: DATE, count: 2, shares: { "159915": 100, "159919": 200 } }]]),
     tokenAvailable: () => true, fetchShares: async () => new Map([["159915", 100]]),
   });
-  assert.equal(result.status, "unavailable");
+  assert.equal(result.status, "incomplete");
   assert.equal(result.days[0].status, "incomplete");
   assert.equal(result.days[0].reason, "TUSHARE_COVERAGE_INCOMPLETE");
   assert.equal(result.summary.both, 1);

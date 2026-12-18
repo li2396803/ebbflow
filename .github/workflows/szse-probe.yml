@@ -23,6 +23,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -39,23 +41,38 @@ jobs:
       - name: Record actual source availability
         if: always()
         run: |
-          if [ -f .run/szse-probe/result.json ]; then
-            cat .run/szse-probe/result.json >> "$GITHUB_STEP_SUMMARY"
-          fi
+          test -s .run/szse-probe/result.json
+          node -e '
+            const r = require("./.run/szse-probe/result.json");
+            const label = r.status === "ok" ? "下载成功，尚需核对同日官方总数" : "下载不可用";
+            if (r.status !== "ok") console.log("::warning::深交所下载不可用，请查看诊断文件，归档与实时下载分别验收");
+            console.log("## 深交所直连 · " + label);
+            console.log("请求日期", r.requestedDate, "，行数", r.count, "，耗时", r.elapsedMs, "ms");
+            console.log("结果", r.error?.code ?? r.status, r.error?.causeCode ?? "");
+          ' | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Compare IPv4 curl transport only after a Node connection failure
         if: always()
         continue-on-error: true
         run: node scripts/probe-szse-transport.mjs
       - name: Independently compare archived official reports with live Tushare
-        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        # PR 仅做公开下载和离线验证。避免向 PR 代码提供凭据或重复消耗查询预算。
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+        id: cross
         continue-on-error: true
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
           TUSHARE_MAX_CALLS_PER_RUN: "12"
         run: node scripts/verify-szse-recovery.mjs --output .run/szse-probe/cross-validation.json
+      - name: Report unavailable or incomplete live validation
+        if: always() && steps.cross.outcome == 'failure'
+        run: |
+          echo "::warning::独立校验未通过，请查看 cross-validation.json 中的单边记录和差异"
+          echo "## 实时交叉校验未通过或不完整" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: szse-official-probe
-          path: .run/szse-probe/
+          path: |
+            .run/szse-probe/*.json
+            .run/szse-probe/*.xlsx
           if-no-files-found: warn

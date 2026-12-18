@@ -2,10 +2,9 @@
 // node scripts/szse-publish.mjs YYYY-MM-DD [--file report.xlsx] [--metadata page1.json]
 import fs from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
-import { fetchSzseReport, parseSzseReport, szseReportUrl } from "../lib/szse-report.mjs";
+import { checkSzseMetadata, fetchSzseReport, parseSzseReport, szseReportUrl } from "../lib/szse-report.mjs";
 import { projectRoot, isMain } from "../lib/cli.mjs";
 
 const ROOT = projectRoot(import.meta.url);
@@ -19,14 +18,45 @@ export function validDate(date) {
 function failure(code, message, details = {}) {
   return Object.assign(new Error(message), { code, details });
 }
-function atomicWrite(file, bytes) {
-  const tmp = file + "." + randomUUID() + ".tmp";
-  try {
-    fs.writeFileSync(tmp, bytes, { flag: "wx" });
-    fs.renameSync(tmp, file);
-  } finally {
-    if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
+function readMetadata(date, file) {
+  const body = fs.readFileSync(file, "utf8");
+  return fetchSzseHistoryMetadata(date, { fetchImpl: async () => new Response(body) });
+}
+
+function checkReceipt(receipt, feed) {
+  if (receipt?.date !== feed.date || receipt.url !== feed.endpointUrl || receipt.bytes !== feed.inputBytes ||
+      receipt.sha256 !== feed.rawSha256 || receipt.fetchedAt !== feed.fetchedAt ||
+      (receipt.status != null && receipt.status !== 200)) {
+    throw failure("RECEIPT_MISMATCH", "下载收据与原始文件或发布凭证不符");
   }
+}
+
+// 同日互斥。先在同一文件系统暂存并验证，最后替换清单。普通写入失败恢复全部已替换项。
+function commitArchive(dir, stage, date) {
+  const lock = path.join(dir, date + ".publish.tmp");
+  fs.mkdirSync(lock);
+  const changed = [];
+  try {
+    for (const suffix of [".xlsx", ".metadata.json", ".receipt.json", ".json"]) {
+      const file = date + suffix;
+      const target = path.join(dir, suffix === ".json" ? "" : "raw", file);
+      const next = path.join(stage, file);
+      const backup = path.join(lock, file);
+      const exists = fs.existsSync(target);
+      if (exists) fs.copyFileSync(target, backup);
+      if (fs.existsSync(next)) fs.renameSync(next, target);
+      else if (exists) fs.unlinkSync(target); // 新一轮未生成的旧收据或元数据不得混用。
+      changed.push({ target, backup, exists });
+    }
+  } catch (error) {
+    for (const { target, backup, exists } of changed.reverse()) {
+      if (exists) fs.renameSync(backup, target);
+      else fs.rmSync(target, { force: true });
+    }
+    fs.rmSync(lock, { recursive: true });
+    throw error;
+  }
+  fs.rmSync(lock, { recursive: true });
 }
 
 // 旧快照不能只加 source 标签就变成已验证文件。
@@ -37,7 +67,10 @@ export function validFeed(j, date) {
   if (!j.shares || typeof j.shares !== "object" || Array.isArray(j.shares)) return false;
   if (!/^[a-f0-9]{64}$/.test(j.rawSha256 ?? "")) return false;
   if (j.rawFile !== "raw/" + date + ".xlsx") return false;
-  if (!Number.isFinite(Date.parse(j.fetchedAt ?? ""))) return false;
+  if (typeof j.fetchedAt !== "string" || !Number.isFinite(Date.parse(j.fetchedAt))) return false;
+  if (j.endpointUrl !== szseReportUrl(date) || j.expectedCount !== j.count ||
+      !Number.isSafeInteger(j.inputBytes) || j.inputBytes < 1 ||
+      !["official-json", "caller"].includes(j.countEvidence)) return false;
   const rows = Object.entries(j.shares);
   return rows.length >= 100 && rows.length === j.count && j.recordCount === j.count &&
     rows.every(([c, w]) => /^1\d{5}$/.test(c) && typeof w === "number" && Number.isFinite(w) && w >= 0);
@@ -57,52 +90,60 @@ export async function publishSzse(date, {
   if (!validDate(date)) throw failure("INVALID_DATE", "请明确指定 YYYY-MM-DD 交易日，不能推测快照日期");
   if (!Number.isFinite(budgetMs) || budgetMs <= 0) throw failure("INVALID_BUDGET", "预算必须是正数");
   const deadline = Date.now() + budgetMs;
-  let countEvidence = "caller";
-  if (metadataFile) {
-    const metaBody = fs.readFileSync(metadataFile, "utf8");
-    const meta = await fetchSzseHistoryMetadata(date, {
-      fetchImpl: async () => new Response(metaBody, { headers: { "content-type": "application/json" } }),
-    });
+  let meta = null;
+  if (metadataFile) meta = await readMetadata(date, metadataFile);
+  else if (!file) meta = await fetchMetadata(date, { budgetMs: Math.min(8000, Math.max(1, deadline - Date.now())), fetchImpl });
+  if (meta) {
     if (expectedCount != null && expectedCount !== meta.recordCount) throw failure("COUNT_MISMATCH", "指定条数与官方元数据不一致");
     expectedCount = meta.recordCount;
-    countEvidence = "official-json";
-  } else if (!file) {
-    const meta = await fetchMetadata(date, { budgetMs: Math.min(8000, Math.max(1, deadline - Date.now())), fetchImpl });
-    expectedCount = meta.recordCount;
-    countEvidence = "official-json";
   }
   if (!Number.isInteger(expectedCount) || expectedCount < 100) {
     throw failure("NO_COVERAGE_BASELINE", "需要完整报表的官方总条数（--metadata 或 --expected-count）");
   }
   fs.mkdirSync(path.join(dir, "raw"), { recursive: true });
-  let result;
-  if (file) {
-    const raw = fs.readFileSync(file);
-    result = await parseSzseReport(raw, { date, expectedCount });
-    result.fetchedAt = fetchedAt || fs.statSync(file).mtime.toISOString();
-    result.endpointUrl = szseReportUrl(date);
-    result.inputBytes = raw.length;
-    atomicWrite(path.join(dir, "raw", date + ".xlsx"), raw);
-  } else {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw failure("BUDGET_EXCEEDED", "官方报表获取总预算耗尽");
-    result = await fetchReport(date, {
-      budgetMs: remaining, expectedCount, rawDir: path.join(dir, "raw"), fetchImpl,
-    });
+  const stage = fs.mkdtempSync(path.join(dir, ".szse-"));
+  const save = (suffix, value) => fs.writeFileSync(path.join(stage, date + suffix), JSON.stringify(value) + "\n");
+  try {
+    let result;
+    if (file) {
+      const raw = fs.readFileSync(file);
+      result = await parseSzseReport(raw, { date, expectedCount });
+      result.fetchedAt = fetchedAt || fs.statSync(file).mtime.toISOString();
+      result.endpointUrl = szseReportUrl(date);
+      result.inputBytes = raw.length;
+      fs.writeFileSync(path.join(stage, date + ".xlsx"), raw);
+    } else {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw failure("BUDGET_EXCEEDED", "官方报表获取总预算耗尽");
+      result = await fetchReport(date, { budgetMs: remaining, expectedCount, rawDir: stage, fetchImpl });
+      save(".receipt.json", {
+        date, url: result.endpointUrl, bytes: result.inputBytes, sha256: result.rawSha256,
+        fetchedAt: result.fetchedAt, ms: result.elapsedMs,
+      });
+    }
+    if (meta) {
+      checkSzseMetadata(meta, result);
+      save(".metadata.json", [{ metadata: meta.metadata, data: meta.rows }]);
+    }
+    const out = {
+      ...result, schemaVersion: 2, source: "szse", endpoint: "history-xlsx",
+      unit: "wan_shares", recordCount: expectedCount, countEvidence: meta ? "official-json" : "caller",
+      rawFile: "raw/" + date + ".xlsx",
+    };
+    if (!validFeed(out, date) || fs.statSync(path.join(stage, date + ".xlsx")).size !== out.inputBytes) {
+      throw failure("INVALID_FEED", "官方报表凭证、日期或数据结构不合格");
+    }
+    save(".json", out);
+    commitArchive(dir, stage, date);
+    return { file: path.join(dir, date + ".json"), date, count: out.count, rawSha256: out.rawSha256 };
+  } finally {
+    fs.rmSync(stage, { recursive: true, force: true });
   }
-  const out = {
-    ...result, schemaVersion: 2, source: "szse", endpoint: "history-xlsx",
-    unit: "wan_shares", recordCount: expectedCount, countEvidence, rawFile: "raw/" + date + ".xlsx",
-  };
-  if (!validFeed(out, date)) throw failure("INVALID_FEED", "官方报表凭证、日期或数据结构不合格");
-  const output = path.join(dir, date + ".json");
-  atomicWrite(output, JSON.stringify(out) + "\n");
-  return { file: output, date, count: out.count, rawSha256: out.rawSha256 };
 }
 
 /** 本地文件与原始 XLSX 按哈希、逐代码数值、日期、单位和总数核验。 */
 export async function loadVerifiedSzseFeeds(keep = 10, {
-  dir = DIR, from = null, to = null,
+  dir = DIR, from = null, to = null, requireOfficialMetadata = false,
   onDiagnostic = (entry) => console.warn("深交所文件", entry.file, entry.error),
 } = {}) {
   const out = new Map();
@@ -115,10 +156,20 @@ export async function loadVerifiedSzseFeeds(keep = 10, {
       const date = file.slice(0, 10);
       const j = JSON.parse(fs.readFileSync(path.join(dir, file), "utf8"));
       if (!validFeed(j, date)) throw failure("INVALID_FEED", "缺少已核验的历史报表凭证，或文件日期/条数不匹配");
-      const raw = fs.readFileSync(path.join(dir, "raw", date + ".xlsx"));
+      if (requireOfficialMetadata && j.countEvidence !== "official-json") {
+        throw failure("OFFICIAL_METADATA_REQUIRED", "人工基准仅供复核，自动入库需要官方首页");
+      }
+      const base = path.join(dir, "raw", date);
+      const raw = fs.readFileSync(base + ".xlsx");
       const parsed = await parseSzseReport(raw, { date, expectedCount: j.recordCount });
-      if (parsed.rawSha256 !== j.rawSha256 || parsed.sourceUnit !== j.sourceUnit || !isDeepStrictEqual(parsed.shares, j.shares)) {
+      if (raw.length !== j.inputBytes || parsed.rawSha256 !== j.rawSha256 || parsed.sourceUnit !== j.sourceUnit || !isDeepStrictEqual(parsed.shares, j.shares)) {
         throw failure("CONTENT_MISMATCH", "官方原始文件与发布数据不一致");
+      }
+      if (j.countEvidence === "official-json") {
+        checkSzseMetadata(await readMetadata(date, base + ".metadata.json"), parsed);
+      }
+      if (fs.existsSync(base + ".receipt.json")) {
+        checkReceipt(JSON.parse(fs.readFileSync(base + ".receipt.json", "utf8")), j);
       }
       out.set(date, { ...j, names: parsed.names });
     } catch (error) {
