@@ -67,6 +67,7 @@ for (const base of ['/data/','/data/legacy/']){
  assert.equal(first.headers.get('cache-control'),'no-store');
  assert.deepEqual(await first.json(),m);
  assert.equal((await get(base+'meta.json')).headers.get('X-Ebbflow-Source'),'edge');
+ assert.equal((await get(base+'charts-unknown.json')).status,404);
  for(const [f,d] of Object.entries(m.files)){
   const v=await get(base+encodeURI(f)+'?v='+d);
   assert.equal(hash(Buffer.from(await v.arrayBuffer())),d)

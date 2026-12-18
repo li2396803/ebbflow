@@ -138,7 +138,8 @@ export default {
       return respond(meta,source);
     }
     const target=(meta?parse(meta):baseline).files[name];
-    if(!target||version&&version!==target)return new Response(null,{status:409,headers:{'Cache-Control':'no-store'}});
+    if(!target)return fail(404);
+    if(version&&version!==target)return fail(409);
     if(baseline.files[name]===target)return localJson();
     const cached=await read(fileKey(target));
     if(cached)return respond(cached.body,'edge');
