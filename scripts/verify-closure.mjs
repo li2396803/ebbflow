@@ -1,16 +1,34 @@
-// 用深交所历史规模复核暂停申赎日与上一个交易日。仅复核有公告的两个交易日，
-// 已有官方行时不再联网。整表须通过既有完整性、日期、单位及覆盖检查才会写入。
-import { recoverSzseOfficial } from "../lib/szse-recovery.mjs";
-export async function verifyClosure(db, { budgetMs = 24000, recover = recoverSzseOfficial, log = console.log } = {}) {
+// 取两天经首页与完整 XLSX 核对的原始份数。只记录该标的核验证据，
+// 不替换原始份额，不把某只基金的证据当作整日交易所覆盖证明。
+import { fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
+import { metaSet } from "../lib/db.mjs";
+export async function verifyClosure(db, { budgetMs = 24000, fetchReport = fetchVerifiedSzseReport, log = console.log } = {}) {
   const from = "2026-11-25", to = "2026-11-26";
-  const read = () => db.prepare(`
+  const rows = db.prepare(`
     SELECT s.date,s.wan,s.src,n.nav FROM share s LEFT JOIN nav n USING (code,date)
     WHERE s.code='159822' AND s.date BETWEEN ? AND ? ORDER BY s.date
   `).all(from,to);
-  const rows = read();
-  if (rows.length === 2 && rows[1].nav == null && rows.some(r => r.src !== "szse") && budgetMs > 0) {
-    const result = await recover(db, { from, to, budgetMs: Math.min(24000,budgetMs) });
-    log("CLOSURE SZSE", JSON.stringify(result.attempts.map(a => [a.date,a.status,a.code || a.error?.code])));
+  if (rows.length !== 2 || rows[1].nav != null || !(budgetMs > 0)) return;
+  log("CLOSURE SHARES", JSON.stringify(rows));
+  const deadline = Date.now() + Math.min(24000,budgetMs);
+  const pair = [];
+  for (const date of [from,to]) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return;
+    let report;
+    try { report = await fetchReport(date, { budgetMs: Math.min(12000,remaining), minCount: 100 }); }
+    catch(e) {
+      log("CLOSURE SZSE",date,e.code ?? "ERROR");
+      return;
+    }
+    const raw = report?.shares?.["159822"] * 10000;
+    const shares = Math.round(raw);
+    if (report?.date !== date || report.source !== "szse" || report.endpoint !== "history-xlsx" ||
+        report.sourceUnit !== "shares" || report.unit !== "wan_shares" || report.count !== report.expectedCount ||
+        !(report.count >= 100) || !/^[a-f0-9]{64}$/.test(report.rawSha256) ||
+        !Number.isSafeInteger(shares) || shares <= 0 || Math.abs(raw-shares) > 1e-5) return;
+    pair.push({ date, shares, hash: report.rawSha256 });
   }
-  log("CLOSURE SHARES", JSON.stringify(read()));
+  metaSet(db,"szse:holiday:159822:2026-11-26",pair);
+  log("CLOSURE SZSE EXACT",JSON.stringify(pair));
 }

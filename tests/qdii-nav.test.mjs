@@ -283,3 +283,21 @@ test("其他日期没有休市特例，若单位净值补齐则使用原序列",
   assert.equal(sub.navClosures, undefined);
   assert.equal(sub.flow[2], null);
 });
+
+test("同为两位万份的旧记录不能盖过 XLSX 里的一份差异", t => {
+  const {db, store} = holidayFixture(t);
+  const key = "szse:holiday:159822:2026-11-26";
+  const pair = [
+    { date:"2026-11-25", shares:100000015, hash:"b".repeat(64) },
+    { date:closed, shares:100000016, hash:"c".repeat(64) },
+  ];
+  metaSet(db,key,pair);
+  assert.equal(store().subs.海外.flow[1],null);
+  pair[1].shares = pair[0].shares;
+  metaSet(db,key,pair);
+  assert.equal(store().subs.海外.flow[1],3);
+  db.exec("UPDATE share SET wan=10000.0015 WHERE date='2026-11-26' AND code='159822'");
+  assert.equal(store().subs.海外.flow[1],3);
+  db.exec("UPDATE share SET wan=10000.0016 WHERE date='2026-11-26' AND code='159822'");
+  assert.equal(store().subs.海外.flow[1],null);
+});
