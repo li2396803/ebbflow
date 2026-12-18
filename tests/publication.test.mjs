@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkPublication } from "../scripts/check-publication.mjs";
+import { checkPublication, checkEvening } from "../scripts/check-publication.mjs";
 
 const day = "2026-12-17";
 function fixture() {
@@ -69,4 +69,22 @@ test("逐文件验收清单和交易日，旧分片、等长错位、缺图均�
   await assert.rejects(check(manifest()), /交易日期不一致/);
   delete old.files["charts-1_行业.json"];
   await assert.rejects(check(old), /缺失图表/);
+});
+
+test("晚间提前更新先验证两市规模、净值覆盖与沪市官方份额", () => {
+  const meta = { lastTradeDate: day, sourceCoverage: { date: day, shares: { sse: 945, szse: 0, ts: 784 } } };
+  const part = etfs => ({ etfs, scale: [1], shares: [1] });
+  const nav = total => ({ total, hit: total - 1, weighted: 0.9999 });
+  const market = { asOf: day, scaleAsOf: day, dates: [day], sh: part(945), sz: part(784), total: part(1729),
+    navCoverage: { date: day, sh: nav(945), sz: nav(784), total: nav(1729) } };
+  checkEvening(meta, market, day);
+  assert.throws(() => checkEvening({ ...meta, sourceCoverage: null }, market, day));
+  assert.throws(() => checkEvening(meta, market, "2026-12-18"));
+  for (const patch of [m => m.scaleAsOf = "2026-12-16", m => m.sh.shares = [], m => m.sz.scale[0] = null,
+    m => m.navCoverage.sh.hit = 930, m => m.navCoverage.sz.weighted = 0.98, m => m.total.etfs++,
+    m => m.navCoverage.total = null, m => m.dates = []]) {
+    const bad = structuredClone(market);
+    patch(bad);
+    assert.throws(() => checkEvening(meta, bad, day));
+  }
 });
