@@ -628,7 +628,8 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
       firstIdx: firstIdxEff,
       lastIdx: lastIdxEff,
       scale: entry.scale ?? null,
-      flow: flowInRange(entry, r.fromIdx, r.toIdx, chartSeries?.flow),
+      flow: entry.pendingNav?.some(d => d > dates[r.fromIdx] && d <= dates[r.toIdx]) ? null :
+        flowInRange(entry, r.fromIdx, r.toIdx, chartSeries?.flow),
       coverage,
       lowStart,
       lowEnd,

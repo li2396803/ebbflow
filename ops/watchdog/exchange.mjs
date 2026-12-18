@@ -49,7 +49,7 @@ export async function serve(request, env, now = Date.now()) {
 }
 
 function endpoint(kind, date) {
-  if (kind === "sse") return "https://query.sse.com.cn/commonQuery.do?isPagination=true&pageHelp.pageSize=100" +
+  if (kind === "sse") return "https://query.sse.com.cn/commonQuery.do?isPagination=true&pageHelp.pageSize=2000" +
     "&pageHelp.pageNo=1&pageHelp.beginPage=1&pageHelp.cacheSize=1&pageHelp.endPage=1" +
     "&sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE=" + date;
   const filter = "&TABKEY=tab1&jjlb=ETF&txtStart=" + date + "&txtEnd=" + date;
@@ -83,9 +83,9 @@ function validPage(raw, kind, date) {
   const codes = new Set();
   if (kind === "sse") {
     const rows = data?.result;
-    return Array.isArray(rows) && rows.length >= 100 && rows.every(r => {
+    return Array.isArray(rows) && rows.length >= 100 && Number(data?.pageHelp?.total) === rows.length && rows.every(r => {
       const code = String(r?.SEC_CODE ?? "").trim();
-      return /^[56]\d{5}$/.test(code) && !codes.has(code) && codes.add(code) &&
+      return /^5\d{5}$/.test(code) && !codes.has(code) && codes.add(code) &&
         String(r.STAT_DATE).slice(0, 10) === date && amount(r.TOT_VOL);
     });
   }
@@ -145,10 +145,12 @@ export async function exchange(storage, path, now = Date.now(), request = fetch)
 }
 
 // GitHub 早班只在热缓存与预算已验证后执行，任一端点未就绪即停止。
-export async function exchangesReady(date, now, request = fetch) {
+export async function exchangesReady(date, now, request = fetch, report = () => {}) {
   if (!allowed(date, now)) return false;
   for (const kind of ["sse", "metadata.json", "report.xlsx"]) {
-    if ((await download(kind, date, request, kind === "metadata.json")).status !== 200) return false;
+    const { status } = await download(kind, date, request, kind === "metadata.json");
+    report(kind, status);
+    if (status !== 200) return false;
   }
   return true;
 }
@@ -182,7 +184,7 @@ async function download(kind, date, request, retryReset = false) {
     if ([401, 403, 429].includes(response.status)) return { status: response.status };
     if (response.status !== 200 || response.redirected || (response.url && response.url !== url)) return { status: 502 };
     if (binary && response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== xlsx) return { status: 502 };
-    const bytes = await bounded(response, binary ? 512 * 1024 : 256 * 1024);
+    const bytes = await bounded(response, market === "sse" ? 4 * 1024 * 1024 : binary ? 512 * 1024 : 256 * 1024);
     if (!validPage(bytes, kind, date)) return { status: 422 };
     // 上交所只返回通过日期验证的标记，不转发原文。
     const body = market === "sse" ? new TextEncoder().encode('{"ready":true}').buffer : bytes.buffer;

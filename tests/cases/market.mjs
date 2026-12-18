@@ -94,10 +94,14 @@ test("全市场：总览标注实际计价日和净值缺口，不把分类池�
         navCoverage: { date: dates[1], total: { hit: 1689, total: 1729 } },
         byType: [{ type: "旧值", scale: 49479.8 }],
       },
-      meta: { counts: { etfs: 1879 } }, cats: [], subsReady: true, subs: {}, stats: {},
+      meta: { counts: { etfs: 1879 }, sourceCoverage: { date: dates[1], shares: { sse: 945, szse: 784 } } }, cats: [], subsReady: true, subs: {}, stats: {},
     });
     assertMatch(hosts.ovKpis.innerHTML, /2026-12-17 净值待补齐/);
     assertMatch(hosts.ovKpis.innerHTML, /1689\/1729/);
+    assertMatch(hosts.ovKpis.innerHTML, /最近可用规模/);
+    assertMatch(hosts.ovKpis.innerHTML, /截至 2026-12-16/);
+    assertMatch(hosts.ovKpis.innerHTML, /上交所份额披露/);
+    assertMatch(hosts.ovKpis.innerHTML, /深交所份额披露/);
     assert(!hosts.ovKpis.innerHTML.includes("1879"));
     assert(!hosts.ovKpis.innerHTML.includes("0.00%"));
     assertMatch(hosts.mktSub.textContent, /规模截至 2026-12-16/);

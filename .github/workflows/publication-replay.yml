@@ -51,6 +51,17 @@ jobs:
               missing, scaleAsOf: market.scaleAsOf, priced: market.navCoverage?.total, latest: market.total.scale.slice(-5) }));
           }
           JS
+  availability:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Read public exchange availability for the current report
         if: github.repository == 'li2396803/ebbflow'
         run: |
@@ -58,7 +69,17 @@ jobs:
           import { readFileSync } from "node:fs";
           import { exchangesReady } from "./ops/watchdog/exchange.mjs";
           const date = JSON.parse(readFileSync("data/series.json")).dates.at(-1);
-          const ready = await exchangesReady(date, Date.now());
+          const ready = await exchangesReady(date, Date.now(), async (url, init) => {
+            const t = Date.now(), host = new URL(url).host;
+            try {
+              const r = await fetch(url, init);
+              console.log("EXCHANGE HTTP", host, r.status, Date.now() - t, r.headers.get("content-type"), r.headers.get("content-length"));
+              return r;
+            } catch (e) {
+              console.log("EXCHANGE HTTP", host, e.cause?.code || e.name);
+              throw e;
+            }
+          }, (kind, status) => console.log("EXCHANGE CHECK", kind, status));
           console.log("EXCHANGE READINESS", date, ready);
           if (!ready) console.log("::warning::Public early check did not confirm both publications, the regular schedule remains available.");
           JS

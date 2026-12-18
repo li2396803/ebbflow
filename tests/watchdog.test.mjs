@@ -252,7 +252,7 @@ function upstreamFixture(modify = () => {}) {
     const binary = new URL(url).searchParams.get("SHOWTYPE") === "xlsx";
     const reply = modify({ sse, binary, url, opts });
     if (reply) return reply;
-    if (sse) return Response.json({ result: rows });
+    if (sse) return Response.json({ result: rows, pageHelp: { total: rows.length } });
     return binary ? new Response(report, { headers: { "Content-Type": mime + ";charset=GBK" } }) : new Response(metadata);
   };
   return { calls, upstream };
@@ -301,8 +301,9 @@ test("09:07 沪深均已发布才派发，三次提前检查与 10:47 共用一�
 
 test("沪深任一源缺失、日期错配、页面截断、非报表或跳转均保留后续补偿", async t => {
   for (const invalid of [
-    ({ sse }) => sse && Response.json({ result: rows.slice(0, 99) }),
-    ({ sse }) => sse && Response.json({ result: rows.map(row => ({ ...row, STAT_DATE: "2026-12-16" })) }),
+    ({ sse }) => sse && Response.json({ result: rows.slice(0, 99), pageHelp: { total: 99 } }),
+    ({ sse }) => sse && Response.json({ result: rows, pageHelp: { total: rows.length + 1 } }),
+    ({ sse }) => sse && Response.json({ pageHelp: { total: rows.length }, result: rows.map(row => ({ ...row, STAT_DATE: "2026-12-16" })) }),
     ({ sse }) => !sse && new Response(metadata.toString().replaceAll(date, "2026-12-16")),
     ({ sse }) => !sse && new Response(null, { status: 302 }),
     ({ binary }) => binary && new Response("<html>", { headers: { "Content-Type": mime } }),

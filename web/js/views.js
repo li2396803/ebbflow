@@ -221,7 +221,7 @@ export function renderOverview(app) {
     host.innerHTML = [
       `<span class="vh-optional">${esc(meta.title || "ETF 细分行业资金流向")}</span>`,
       `<span class="chip chip--line">数据截至 ${esc(meta.lastTradeDate || "—")}</span>`,
-      exchanges.length ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
+      exchanges.length && !(app.market?.asOf === r?.to && app.market?.total?.scale?.at(-1) == null) ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
       meta.pendingNav?.length ? `<span class="chip chip--warn" title="${esc(meta.pendingNav.join("、"))}">净值待补 · ${esc(meta.pendingNav.length)} 个小类</span>` : "",
       `<span class="chip chip--line">${esc(rangeText(app))}</span>`,
       meta.counts ? `<span class="chip chip--line vh-optional">${meta.counts.subs} 小类 / ${meta.counts.etfs} 只 ETF</span>` : "",
@@ -242,6 +242,7 @@ function flowSumRange(app, name) {
   const entry = app?.subs?.[name];
   const arr = Array.isArray(entry?.flowSeries) ? entry.flowSeries : null;
   const r = state.rangeInfo;
+  if (entry?.pendingNav?.some(d => d > r.from && d <= r.to)) return null;
   if (arr && r.fromIdx >= 0) {
     let sum = 0;
     let any = false;
@@ -295,6 +296,27 @@ function renderOverviewKpis(app) {
     if (v == null) return { num: "—", unit: "" };
     return big(v, unit);
   };
+  // 净值迟报时以明确标注日期的上一笔可用规模作参考，不代入当前区间收益。
+  const raw = app.meta?.sourceCoverage;
+  const nav = app.market?.navCoverage;
+  if (sc.last == null && ms && nav?.date === r.to && nav.total?.total > 0 && raw?.date === r.to &&
+      raw.shares?.sse > 0 && raw.shares?.szse > 0) {
+    let last = sc.series.length - 1;
+    while (last >= 0 && !Number.isFinite(sc.series[last])) last--;
+    const ref = fmtBig(last < 0 ? null : sc.series[last], "亿元");
+    const refLabel = last < 0 ? "区间内规模暂缺" : "截至 " + ms.dates[last];
+    const date = esc(r.to);
+    const hint = "净值覆盖达标后自动恢复区间指标。上一日规模只作参考，不参与本期涨跌计算。";
+    host.innerHTML = [
+      card("最近可用规模", ref.num, ref.unit, esc(refLabel),
+        last < 0 ? "" : sparkSVG(sc.series.slice(0, last + 1), { w: 160, h: 44, color: accent, area: true }),
+        "var(--accent)", hint),
+      card("净值计价进度", nav.total.hit + "/" + nav.total.total, "只", date + " 净值待补齐", "", "var(--ink-3)", hint),
+      card("上交所份额披露", String(raw.shares.sse), "只", date + " · 官方份额", "", "var(--accent)"),
+      card("深交所份额披露", String(raw.shares.szse), "只", date + (raw.szseVerifiedAt ? " · 已核验官方报表" : " · 官方份额"), "", "var(--accent)"),
+    ].join("");
+    return;
+  }
   const b1 = fmtBig(sc.last, "亿元");
   const catFlows = (app.cats || []).map((c) => ({
     key: c.key,
