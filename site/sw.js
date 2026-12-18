@@ -4,29 +4,29 @@
    构建期由 vite 插件注入版本号与预缓存清单（见 vite.config.mjs 的 ebbflow-sw）。
    策略：
    · 导航请求：network-first，离线回落到缓存的 index.html（应用壳）
-   · data/**\/*.json：stale-while-revalidate（先回缓存，后台更新）
+   · data/**\/*.json：清单联网优先，按摘要复用分片，断网时只回落到同版
    · data/archive/*：cache-first（历史快照不可变）
    · assets/*：cache-first（文件名带内容哈希）
    ========================================================================== */
-const BUILD = "2c3f9d4b6468";
+const BUILD = "0226c306aa94";
 const PRECACHE = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
-  "assets/echarts-CwZejCZL.js",
+  "assets/echarts-9pedu2qS.js",
   "assets/favicon-32-ZsoecZyu.png",
   "assets/favicon-DC2ug5o6.svg",
   "assets/icon-192.png",
   "assets/icon-512.png",
   "assets/icon-maskable-512.png",
-  "assets/index-5NNDHlMa.js",
+  "assets/index-tkU2B13X.js",
   "assets/parse-worker-Cf78Uxl7.js",
   "assets/style-BhGeFOle.css",
-  "assets/vendor-echarts-D6uU4WK4.js"
+  "assets/vendor-echarts-DZ1IQ8X-.js"
 ];
 
 const SHELL_CACHE = `ebbflow-shell-${BUILD}`;
-const DATA_CACHE = `ebbflow-data-${BUILD}`;
+const DATA_CACHE = "ebbflow-data-verified-v1";
 const ARCHIVE_CACHE = `ebbflow-archive-${BUILD}`;
 
 self.addEventListener("install", (event) => {
@@ -69,21 +69,44 @@ async function cacheFirst(req, cacheName) {
   return res;
 }
 
-async function staleWhileRevalidate(req) {
-  const cache = await caches.open(DATA_CACHE);
-  const hit = await cache.match(req);
-  const network = fetch(req)
-    .then((res) => {
-      if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
-      return res;
-    })
-    .catch(() => null);
-  if (hit) {
-    network.catch(() => {});
-    return hit;
+// meta 只在网络不可用时回落到同一口径的缓存。内容哈希不同的分片绝不混用。
+// fresh 参数只用于绕过旧 SW 与 HTTP 缓存，不作为永久存储键。
+async function publishedData(req, url) {
+  const digest = url.searchParams.get("v");
+  const versioned = /^[0-9a-f]{64}$/.test(digest || "");
+  const key = url.origin + url.pathname + (versioned ? "?v=" + digest : "");
+  const cache = await caches.open(DATA_CACHE).catch(() => null);
+  const match = () => cache?.match(key).catch(() => null);
+  if (versioned && !url.searchParams.has("fresh")) {
+    const hit = await match();
+    if (hit) return hit;
   }
-  const fresh = await network;
-  return fresh || Response.error();
+  let res;
+  try {
+    res = await fetch(req, { cache: "no-store" });
+  } catch {
+    const hit = await match();
+    if (!hit) return Response.error();
+    const headers = new Headers(hit.headers);
+    headers.set("X-Ebbflow-Cache", "offline");
+    return new Response(hit.body, { headers });
+  }
+  if (!cache || !res.ok || !/json/i.test(res.headers.get("content-type") || "")) return res;
+  try {
+    if (versioned) {
+      const hash = await crypto.subtle.digest("SHA-256", await res.clone().arrayBuffer());
+      if (Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, "0")).join("") !== digest) return res;
+    } else {
+      await res.clone().json();
+    }
+    await cache.put(key, res.clone());
+    if (versioned) {
+      // 保留最近两份以便旧标签页跨版本使用，不无限累积历史分片。
+      const versions = await cache.keys(key, { ignoreSearch: true });
+      await Promise.all(versions.slice(0, -2).map(old => cache.delete(old)));
+    }
+  } catch { /* 缓存写失败不妨碍正常联网使用 */ }
+  return res;
 }
 
 self.addEventListener("fetch", (event) => {
@@ -102,15 +125,17 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(
       (async () => {
         try {
-          const fresh = await fetch(req);
-          const cache = await caches.open(SHELL_CACHE);
-          cache.put("./index.html", fresh.clone()).catch(() => {});
+          const fresh = await fetch(req, { cache: "no-cache" });
+          if (fresh.ok && /html/i.test(fresh.headers.get("content-type") || "")) {
+            const cache = await caches.open(SHELL_CACHE).catch(() => null);
+            await cache?.put("./index.html", fresh.clone()).catch(() => {});
+          }
           return fresh;
         } catch {
           const cache = await caches.open(SHELL_CACHE);
           return (
-            (await cache.match(req)) ||
             (await cache.match("./index.html")) ||
+            (await cache.match(req)) ||
             (await cache.match("./")) ||
             Response.error()
           );
@@ -126,7 +151,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
   if (/\/data\//.test(path) && /\.json$/.test(path)) {
-    event.respondWith(staleWhileRevalidate(req));
+    if (!url.searchParams.has("check")) event.respondWith(publishedData(req, url));
     return;
   }
   if (/\/assets\//.test(path)) {
