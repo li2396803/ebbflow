@@ -14,6 +14,7 @@ import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
 import { readMarketDays } from "../lib/market.mjs";
 import { recoverQdii } from "../lib/qdii-nav.mjs";
+import { verifyClosure } from "./verify-closure.mjs";
 import { buildSite } from "../lib/build/site.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
@@ -330,6 +331,11 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     if (attempt.status === "error" || attempt.status === "rejected") {
       note.push(`深交所 ${attempt.date || "本地文件"}：${JSON.stringify(attempt.error || attempt)}`);
     }
+  }
+  if (process.env.CHECK_NAV_CLOSURE === "1" && process.env.SZSE !== "0" &&
+      !szseAttempts.some(a => [401,403,429].includes(a.error?.status) || a.error?.transport === "cloudflare")) {
+    try { await verifyClosure(db, { budgetMs: 24000 - (Date.now() - tSzse0), log }); }
+    catch { note.push("暂停申赎日的历史份额未完成官方复核，保留原始数据"); }
   }
   const szseMs = Date.now() - tSzse0;
   // 2.02) 新旧缺口共用回补预算。写入后仍需通过下方原有的交易轴覆盖检查。

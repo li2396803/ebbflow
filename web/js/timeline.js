@@ -1,4 +1,5 @@
 // @ts-check
+import { pendingDates } from "./coverage.js";
 
 /** 交易日轴的首尾必须显示日。自动抽样会把中间日期（例如 12/4）留作最右刻度。 */
 export function dateTicks(dates, start = 0, end = dates.length - 1) {
@@ -27,7 +28,7 @@ export function sumAlignedSeries(dates, series, metric, subs) {
   const values = new Array(dates.length).fill(null);
   const pending = new Set();
   for (const s of series) {
-    for (const date of subs?.[s.name]?.pendingNav ?? []) pending.add(date);
+    for (const date of pendingDates(subs?.[s.name], metric)) pending.add(date);
     const raw = s[metric] ?? [];
     for (let i = 0; i < Math.min(raw.length, dates.length); i++) {
       if (Number.isFinite(raw[i])) values[i] = (values[i] ?? 0) + raw[i];

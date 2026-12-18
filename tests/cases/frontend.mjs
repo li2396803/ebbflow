@@ -243,3 +243,70 @@ test("离线：清单先联网，断网只回落同口径和同版本，错误�
   assertEq((await request("legacy/meta.json?fresh=6")).ok, false);
   assertEq(await request("meta.json?check=1"), undefined);
 });
+
+test("纽约休市只留空缺净值的规模，分类、图例、成分区间保留已核实的净申购", async () => {
+  const { computeStats, state } = await import("../../web/js/state.js");
+  const { sumAlignedSeries } = await import("../../web/js/timeline.js");
+  const { rangeContext } = await import("../../web/js/etf-range.js");
+  const { pendingInRange } = await import("../../web/js/views.js");
+  const dates = ["2026-11-25", "2026-11-26", "2026-11-27"];
+  const r = { from: dates[0], to: dates[1], fromIdx: 0, toIdx: 1, days: 2 };
+  const saved = { calendar: state.calendar, rangeInfo: state.rangeInfo };
+  const entry = { cat: "A", pendingNav: [r.to], navClosures: [r.to], pendingFlow: [], flowSeries: [10, 2, 4] };
+  const chart = { dates, series: [{ name: "海外", scale: [80, null, 88], flow: entry.flowSeries },
+    { name: "其他", scale: [20, 25, 28], flow: [1, 3, 5] }] };
+  const app = { subs: { 海外: entry }, chartData: new Map([["A", chart]]), etfRanges: new Map([["A", {}]]) };
+  try {
+    Object.assign(state, { calendar: dates, rangeInfo: r });
+    const stats = computeStats(app.subs, r, () => chart);
+    assertEq(stats.byName.get("海外").flow, 2);
+    assertEq(stats.byName.get("海外").last, null);
+    assertEq(stats.byCat.get("A").pct, null);
+    assertEq(pendingInRange(app, ["海外"]).flowDate, null);
+    assertEq(pendingInRange(app, ["海外"]).last, true);
+    assertEq(sumAlignedSeries(dates, chart.series, "scale", app.subs).values[1], null);
+    assertEq(sumAlignedSeries(dates, chart.series, "flow", app.subs).values[1], 5);
+    const ctx = await rangeContext(app, "海外", []);
+    assertEq(ctx.flowSum, 2);
+    assertEq(ctx.scaleEnd, null);
+    assertEq(ctx.scalePct, null);
+    entry.pendingFlow = [r.to];
+    assertEq(computeStats(app.subs, r, () => chart).byName.get("海外").flow, null);
+    assertEq((await rangeContext(app, "海外", [])).flowSum, null);
+    assertEq(sumAlignedSeries(dates, chart.series, "flow", app.subs).values[1], null);
+    assertEq(pendingInRange(app, ["海外"], { from: r.to, to: dates[2] }).flowDate, null);
+  } finally { Object.assign(state, saved); }
+});
+
+test("总览按公告解释休市，净申购不可核实时不提示份额未变，也不当作迟报", async () => {
+  const { state } = await import("../../web/js/state.js");
+  const { renderOverview } = await import("../../web/js/views.js");
+  const saved = { document: globalThis.document, style: globalThis.getComputedStyle, range: state.rangeInfo };
+  const hosts = { ovKpis: {}, mktNote: {} };
+  const dates = ["2026-11-25", "2026-11-26", "2026-11-27"];
+  const entry = { pendingNav: [dates[1]], navClosures: [dates[1]], pendingFlow: [], flowSeries: [100, 2, 3] };
+  const app = { market: { dates, total: { scale: [100, 112, 120] } },
+    cats: [], subsReady: true, flowComplete: true, subs: { 海外: entry }, stats: {} };
+  try {
+    globalThis.document = { getElementById: id => hosts[id] ?? null, documentElement: {} };
+    globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    state.rangeInfo = { fromIdx: 0, toIdx: 2, from: dates[0], to: dates[2], days: 3 };
+    renderOverview(app);
+    assertMatch(hosts.ovKpis.innerHTML, /区间净申购[\s\S]*?\+5\.0/);
+    assertMatch(hosts.mktNote.textContent, /2026-11-26 纽约休市，159822 暂停申赎，无同日净值/);
+    assertMatch(hosts.mktNote.textContent, /官方份额未变/);
+    app.market.total.scale[1] = null;
+    renderOverview(app);
+    assertMatch(hosts.ovKpis.innerHTML, /1 天净申购缺失/);
+    app.market.total.scale[1] = 112;
+    entry.pendingFlow = [dates[1]];
+    renderOverview(app);
+    assertMatch(hosts.ovKpis.innerHTML, /1 天净申购缺失/);
+    assertMatch(hosts.mktNote.textContent, /纽约休市.*当日净申购无法核实/);
+    assert(!hosts.mktNote.textContent.includes("官方份额未变"));
+  } finally {
+    state.rangeInfo = saved.range;
+    globalThis.document = saved.document;
+    globalThis.getComputedStyle = saved.style;
+  }
+});

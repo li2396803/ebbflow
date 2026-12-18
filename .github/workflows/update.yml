@@ -246,6 +246,7 @@ jobs:
               const n = req.navDays ?? 12;
               if (!Number.isSafeInteger(n) || n < 1 || n > 120) throw Error("补数天数超出范围");
               process.env.NAV_HEAL_DAYS = String(n);
+              if (req.checkNavClosure === true) process.env.CHECK_NAV_CLOSURE = "1";
             }
             const r = await update({ lookback });
             console.log("update() →", JSON.stringify(r));

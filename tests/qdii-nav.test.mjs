@@ -204,3 +204,82 @@ test("全市场已过覆盖线时也能核对三日以外的小类，旧日未�
   assert.equal((await recover(db, { ...opts, now:later+86400000 })).inserted,1);
   assert.equal(navMap(db,date).get(code),1.212);
 });
+
+import { markDaySource } from "../lib/db.mjs";
+import { buildSubs, buildTables, loadStore } from "../lib/payloads.mjs";
+import { mkUniverse } from "./helpers.mjs";
+
+const closed = "2026-11-26";
+function holidayFixture(t) {
+  const db = setup(t);
+  const codes = ["159822", "510300", "510500", "510050"];
+  const universe = mkUniverse({ 海外: { codes } });
+  for (const id of codes) db.prepare("INSERT INTO fund(code,name) VALUES(?,?)")
+    .run(id, id === "159822" ? "海外ETF(QDII)" : "其他ETF");
+  for (const [i, day] of ["2026-11-25", closed, "2026-11-27"].entries()) {
+    markDaySource(db, day, "sse");
+    markDaySource(db, day, "szse");
+    putShares(db, day, Object.fromEntries(codes.map(id => [id, {
+      wan: id === "159822" ? 10000 : 10000 * (i + 1), src: id === "159822" ? "szse" : "sse",
+    }])));
+    putNav(db, codes.filter(id => id !== "159822" || day !== closed).map(id => [id, day, 1]));
+    putQuotes(db, [{ date: day, code: "159822", close: 2 }]);
+    db.prepare("INSERT INTO series(sub,date,val,scale,flow,coverage) VALUES('海外',?,?,?,?,?)")
+      .run(day, 4 + 3*i, day === closed ? 6 : 4 + 3*i, i ? 3 : null, day === closed ? 0.75 : 1);
+  }
+  return { db, universe, store: to => loadStore(db, { universe, to }) };
+}
+
+test("纽约休市只保留能精确计算的净申购，不填净值或规模，不把缺失规模计入涨跌榜", t => {
+  const { db, universe, store } = holidayFixture(t);
+  for (const [to, expected] of [[closed, 3], ["2026-11-27", 6]]) {
+    const data = store(to);
+    const sub = buildSubs(db, data, universe).海外;
+    assert.deepEqual(sub.navClosures, [closed]);
+    assert.deepEqual(sub.pendingNav, [closed]);
+    assert.deepEqual(sub.pendingFlow, []);
+    assert.equal(sub.flowSeries[1], 3);
+    assert.equal(data.subs.海外.scale[1], null);
+    assert.equal(sub.flow, expected);
+    const table = buildTables(data, universe);
+    assert.equal(table.cats[0].flow, expected);
+    assert.equal(table.all[0].flow, expected);
+    assert.equal(table.top.length, to === closed ? 0 : 1);
+    assert.equal(table.all[0].pct, to === closed ? null : 150);
+    delete data.subs.海外.pendingFlow;
+    assert.equal(buildTables(data, universe).cats[0].flow, null);
+  }
+  assert.equal(navMap(db, closed).has("159822"), false);
+});
+
+test("休市日份额变化、非官方份额、折算、上市、其他缺口或无原始净申购均不可放行", t => {
+  for (const sql of [
+    "UPDATE share SET wan=wan+0.00001 WHERE code='159822' AND date='2026-11-26'",
+    "UPDATE share SET src='ts' WHERE code='159822' AND date='2026-11-25'",
+    "UPDATE share SET src='sse' WHERE code='159822'",
+    "INSERT INTO event VALUES('159822','2026-11-26','split',2)",
+    "UPDATE fund SET list_date='2026-11-26' WHERE code='159822'",
+    "DELETE FROM nav WHERE code='510300' AND date='2026-11-26'",
+    "UPDATE series SET flow=NULL WHERE date='2026-11-26'",
+  ]) {
+    const { db, universe, store } = holidayFixture(t);
+    db.exec(sql);
+    const data = store();
+    const sub = buildSubs(db, data, universe).海外;
+    assert.deepEqual(sub.navClosures, [closed], sql);
+    assert.deepEqual(sub.pendingFlow, [closed], sql);
+    assert.equal(sub.flowSeries[1], null);
+    assert.equal(sub.flow, null);
+    assert.equal(buildTables(data, universe).all[0].flow, null);
+  }
+});
+
+test("其他日期没有休市特例，若单位净值补齐则使用原序列", t => {
+  const { db, store } = holidayFixture(t);
+  putNav(db, [["159822", closed, 1]]);
+  db.exec("DELETE FROM nav WHERE code='159822' AND date='2026-11-27'");
+  const sub = store().subs.海外;
+  assert.deepEqual(sub.pendingFlow, ["2026-11-27"]);
+  assert.equal(sub.navClosures, undefined);
+  assert.equal(sub.flow[2], null);
+});

@@ -61,7 +61,7 @@ import { initDetail, openDetail, initAllSubs, openAllSubs, initQuality } from ".
 import { toast } from "./ui.js";
 import { COMPARE_COLORS } from "./util.js";
 import { endpointValue, sumAlignedSeries } from "./timeline.js";
-import { coverageOf, effectiveIndex, lowSpans, LOW_COVERAGE } from "./coverage.js";
+import { pendingDates, coverageOf, effectiveIndex, lowSpans, LOW_COVERAGE } from "./coverage.js";
 
 // 是否显式要求在本机启用 Service Worker（写 URL 前捕获，避免被 writeURL 清掉查询参数）
 const SW_FORCED = new URLSearchParams(location.search).has("sw");
@@ -891,7 +891,7 @@ function buildChartPayload(payload, catKey) {
       series = compare.map((c, i) => {
         const arr = c.series.flow || [];
         let acc = 0;
-        const gap = app.subs?.[c.name]?.pendingNav?.find(date => date > dates[a] && date <= dates[b]);
+        const gap = pendingDates(app.subs?.[c.name], "flow").find(date => date > dates[a] && date <= dates[b]);
         const vals = arr.map((v, i) => {
           if (i < a) return null;
           if (i > b) return null;
@@ -936,7 +936,7 @@ function buildChartPayload(payload, catKey) {
         values,
         coverage: cov,
         lowSpans: lowSpans(cov, a, b),
-        pending: new Set(app.subs?.[s.name]?.pendingNav ?? []),
+        pending: new Set(pendingDates(app.subs?.[s.name], metric)),
       };
     });
     // 「其他」= 其余小类按指标聚合
