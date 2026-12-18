@@ -156,23 +156,40 @@ jobs:
           ' CHANGELOG.md > "$notes"
           test -s "$notes" || { echo "::error::CHANGELOG.md 缺少 $tag"; exit 1; }
           if git show-ref --verify --quiet "refs/tags/$tag"; then
-            test "$(git rev-list -n 1 "$tag")" = "$GITHUB_SHA" || {
+            test "$(git rev-parse --verify "refs/tags/$tag^{commit}")" = "$GITHUB_SHA" || {
               echo "::error::$tag 已指向其他提交，禁止覆盖"
               exit 1
             }
           fi
+          # 0 已发布，1 确认不存在，2 查询失败，3 状态冲突。不要靠 CLI 错误文案推断 HTTP 状态。
           release_state() {
-            local response err="$RUNNER_TEMP/release-query.err"
-            if response=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$err"); then
-              if jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null' <<< "$response" >/dev/null; then
-                return 0
-              fi
-              echo "::error::Release 状态冲突"
-              return 3
+            local response status body rc=0 err="$RUNNER_TEMP/release-query.err"
+            response=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$err") || rc=$?
+            status=$(awk 'NR == 1 && $1 ~ /^HTTP\// {print $2}' <<< "$response")
+            body=$(awk 'body {print} /^\r?$/ {body=1}' <<< "$response")
+            if [ "$status" = 404 ] && [ "$rc" = 1 ] &&
+              jq -se 'length == 1 and (.[0].message | type == "string" and length > 0)' <<< "$body" >/dev/null; then
+              return 1
             fi
-            if grep -Eq 'HTTP 404([[:space:]]|$)' "$err"; then return 1; fi
-            cat "$err" >&2
-            return 2
+            if [ "$status" != 200 ] || [ "$rc" != 0 ]; then
+              cat "$err" >&2
+              echo "::warning::Release 查询失败 (HTTP ${status:-unknown}, exit $rc)" >&2
+              return 2
+            fi
+            if jq -se --arg tag "$tag" 'length == 1 and (.[0] |
+              .tag_name == $tag and .draft == false and .prerelease == false and
+              (.published_at | fromdateiso8601 > 0))' <<< "$body" >/dev/null; then
+              return 0
+            fi
+            echo "::error::Release 状态冲突或响应无效"
+            return 3
+          }
+          # 按标签查询只返回已发布的 Release。创建前检查含草稿的完整分页列表。
+          check_release_list() {
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" |
+              jq -se --arg tag "$tag" 'length > 0 and all(.[];
+                type == "array" and all(.[]; (.tag_name | type == "string") and .tag_name != $tag)
+              )' >/dev/null
           }
           remote_tag_state() {
             local refs actual rc
@@ -204,19 +221,31 @@ jobs:
             1) ;;
             *) exit 1 ;;
           esac
-          tag_rc=0
-          remote_tag_state || tag_rc=$?
-          case "$tag_rc" in 0|1) ;; *) exit 1 ;; esac
+          check_release_list || { echo "::error::$tag 已存在或无法排除同名草稿，停止创建"; exit 1; }
+          before_create=0
+          remote_tag_state || before_create=$?
+          tag_flags=()
+          case "$before_create" in
+            0) tag_flags=(--verify-tag) ;;
+            1)
+              if [ "$tag_rc" = 0 ] || git show-ref --verify --quiet "refs/tags/$tag"; then
+                echo "::error::$tag 已从远端消失，禁止重建"
+                exit 1
+              fi
+              ;;
+            *) exit 1 ;;
+          esac
           create_rc=0
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ebbflow $tag" --notes-file "$notes" || create_rc=$?
+          gh release create "$tag" "${tag_flags[@]}" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ebbflow $tag" --notes-file "$notes" || create_rc=$?
+          # 一次创建后只读重查。最后核对远端标签，避免跨查询使用过期 SHA。
           for delay in 0 2 4 8 16; do
             sleep "$delay"
-            tag_rc=0
-            remote_tag_state || tag_rc=$?
-            if [ "$tag_rc" -eq 3 ]; then exit 1; fi
             release_rc=0
             release_state || release_rc=$?
             if [ "$release_rc" -eq 3 ]; then exit 1; fi
+            tag_rc=0
+            remote_tag_state || tag_rc=$?
+            if [ "$tag_rc" -eq 3 ]; then exit 1; fi
             if [ "$tag_rc" -eq 0 ] && [ "$release_rc" -eq 0 ]; then
               if [ "$create_rc" -ne 0 ]; then
                 echo "::warning::创建响应异常，但远端发布已确认成功"
