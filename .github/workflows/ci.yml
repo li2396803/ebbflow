@@ -101,7 +101,7 @@ jobs:
           fi
 
       - name: 调度补偿离线回归
-        run: node --test tests/watchdog.test.mjs
+        run: node --test tests/watchdog.test.mjs tests/publication.test.mjs
 
       - name: 仓库自检
         run: node scripts/lint.mjs

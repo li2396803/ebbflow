@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { openDb, putShares, recordRun, metaSet, metaGet, dbStats, tradingDates, axisDiagnostics, dayCoverage } from "../lib/db.mjs";
-import { fetchSseDay, candidateDates, mapLimit, sourceDiagnostic } from "../lib/sources.mjs";
+import { createSseBatch, candidateDates, mapLimit, sourceDiagnostic } from "../lib/sources.mjs";
 import { shareOnDate, navOnDate, hasToken, bindBudget, callStats } from "../lib/tushare.mjs";
 import { acquireLock, releaseLock, lockInfo } from "../lib/lock.mjs";
 import { assessDay, BAND } from "../lib/invariants.mjs";
@@ -78,7 +78,7 @@ function historyComplete(db) {
 }
 
 /** 历史不完整（新库/CI 首次运行/深市缺失）时自动做一次全量回补 */
-async function ensureHistory(db, warn, quiet) {
+async function ensureHistory(db, warn, quiet, fetchSseDay) {
   if (historyComplete(db)) return null;
   const have = tradingDates(db).length;
   const codesHave = db.prepare("SELECT COUNT(DISTINCT code) n FROM share").get()?.n ?? 0;
@@ -87,7 +87,7 @@ async function ensureHistory(db, warn, quiet) {
   const to = new Date().toISOString().slice(0, 10);
   const from = new Date(Date.now() - 5 * 365 * 86400000).toISOString().slice(0, 10);
 
-  const sse = await ingestExchangeRange(db, { from, to, onProgress: (n) => { if (!quiet && n % 30000 < 1000) process.stdout.write("."); } });
+  const sse = await ingestExchangeRange(db, { from, to, fetchSseDay, onProgress: (n) => { if (!quiet && n % 30000 < 1000) process.stdout.write("."); } });
   if (!quiet) log(`\n上交所回补：${sse.ok} 个交易日 / 写入 ${sse.written} 行`);
   if (hasToken()) {
     // 名录为空时先拉名录，否则 etfCodes() 是空数组，回补会「0 只」
@@ -110,6 +110,39 @@ async function ensureHistory(db, warn, quiet) {
   return { sse, have };
 }
 
+// 净值表没有「零行」的分组。先从有份额的交易日找近期缺口，再按原顺序修复历史截断。
+export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDate, now = Date.now() }) {
+  const result = { written: [], failed: [] };
+  if (!Number.isSafeInteger(maxDays) || maxDays <= 0) return result;
+  const recent = [...new Set(days)].sort().reverse();
+  const cutoff = new Date(now - 400 * 86400000).toISOString().slice(0, 10);
+  const rows = db.prepare("SELECT date, COUNT(*) n FROM nav WHERE date >= ? GROUP BY date ORDER BY date")
+    .all(recent.at(-1) < cutoff ? recent.at(-1) : cutoff);
+  const byDate = new Map(rows.map(({ date, n }) => [date, n]));
+  const history = rows.filter(({ date }) => date >= cutoff);
+  const counts = history.map(({ n }) => n).sort((a, b) => a - b);
+  const floor = counts.length > 10 ? counts[Math.floor(counts.length / 2)] * 0.9 : 0;
+  const published = db.prepare(`
+    SELECT COUNT(*) n FROM share s JOIN dayinfo d ON d.date = s.date
+    WHERE s.date = ? AND (d.has_sse = 1 OR d.has_ts = 1)
+  `);
+  const priority = recent.filter((date) => {
+    const total = published.get(date).n;
+    // 即使还没有足够的历史计算中位数，也要补取低于交易轴净值门槛的日期。
+    return total > 0 && (byDate.get(date) ?? 0) < Math.max(total / 2, floor);
+  });
+  const old = history.filter(({ n }) => n < floor).map(({ date }) => date);
+  for (const date of [...new Set([...priority, ...old])].slice(0, maxDays)) {
+    let values;
+    try { values = await fetchNav(date); }
+    catch { result.failed.push(date); continue; }
+    if (!values.size) continue;
+    putNav(db, [...values].map(([code, value]) => [code, date, value]));
+    result.written.push(date);
+  }
+  return result;
+}
+
 async function run({ quiet = false, lookback = 15 } = {}) {
   const t0 = Date.now();
   const db = openDb();
@@ -118,8 +151,9 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   // info 级：不影响正确性、也无需人处理的说明（例如交易所接口不可达但已被兜底覆盖）
   const note = [];
 
+  const fetchSseDay = createSseBatch();
   try {
-    await ensureHistory(db, warn, quiet);
+    await ensureHistory(db, warn, quiet, fetchSseDay);
   } catch (e) {
     warn.push(`历史自动回补失败：${String(e.message || e).slice(0, 80)}`);
   }
@@ -177,7 +211,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   const end = [anchor ?? bjNow, bjNow].sort().pop();
   const from = new Date(new Date(end + "T00:00:00Z").getTime() - lookback * 86400000).toISOString().slice(0, 10);
   const days = candidateDates(from, end);
-  let sseDays = 0;
+  let sseDays = 0, sseDenied = null;
   const sseNames = new Map();
   await mapLimit(days, 4, async (d) => {
     try {
@@ -188,6 +222,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
       markDaySource(db, d, "sse"); // 交易日轴依赖这个标志，漏了会让新的一天永远进不了轴
       sseDays++;
     } catch (e) {
+      if ([401, 403, 429].includes(e?.details?.status)) sseDenied = e.details.status;
       // 区分「这天真的缺数据」和「这天早已入库、只是本次重抓失败」：
       // lookback 会重复抓最近 15 天，偶尔一次网络抖动不该每天刷一条告警。
       // 判据：库里该日已有近 20 日中位数 60% 以上的沪市官方份额 → 视为已入库，降级为 info。
@@ -245,28 +280,11 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     }
   }
   const szseMs = Date.now() - tSzse0;
-  // 2.02) 净值自愈：按日净值查询曾因未翻页被截断，老库里大量日子缺净值。
-  //       每次运行挑「行数明显偏少」的最近 N 天补一次（有预算上限，避免拖慢日常）。
-  {
-    const HEAL_DAYS = Number(process.env.NAV_HEAL_DAYS || 12);
-    if (HEAL_DAYS > 0 && hasToken()) {
-      const rows = db
-        .prepare("SELECT date, COUNT(*) n FROM nav WHERE date >= ? GROUP BY date ORDER BY date")
-        .all(new Date(Date.now() - 400 * 86400000).toISOString().slice(0, 10));
-      if (rows.length > 10) {
-        const counts = rows.map((r) => r.n).sort((a, b) => a - b);
-        const med = counts[Math.floor(counts.length / 2)];
-        const thin = rows.filter((r) => r.n < med * 0.9).map((r) => r.date).slice(0, HEAL_DAYS);
-        let fixed = 0;
-        for (const d of thin) {
-          try {
-            const m = await navOnDate(d);
-            if (m.size) { putNav(db, [...m].map(([c, v]) => [c, d, v])); fixed++; }
-          } catch {}
-        }
-        if (fixed && !quiet) log(`净值自愈：补齐 ${fixed} 天（中位数 ${med} 行）`);
-      }
-    }
+  // 2.02) 新旧缺口共用回补预算。写入后仍需通过下方原有的交易轴覆盖检查。
+  if (hasToken()) {
+    const nav = await healRecentNav(db, { days, maxDays: Number(process.env.NAV_HEAL_DAYS || 12) });
+    if (nav.written.length && !quiet) log(`净值回补写入 ${nav.written.length} 天（${nav.written.join("、")}）`);
+    if (nav.failed.length) note.push(`净值回补请求失败（${nav.failed.join("、")}），沿用已有数据`);
   }
 
   // 2.05) 完整性闸门（P0-1）：进时间轴的每一天，两市覆盖都要在「近 20 个交易日中位数」的合理区间内。
@@ -408,7 +426,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     tushare: callStats(),
     sources: {
       ts: { ms: tsMs, date: tsSnapshot.date, rows: tsSnapshot.rows, expected: tsSnapshot.expected, skipped: tsSnapshot.skipped },
-      sse: { ms: sseMs, days: sseDays, requested: days.length },
+      sse: { ms: sseMs, days: sseDays, requested: days.length, denied: sseDenied },
       szse: { ms: szseMs, info: szseInfo, attempts: szseAttempts },
       quotes: { ms: quotesMs },
     },

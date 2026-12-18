@@ -8,6 +8,9 @@ import { previous, trading } from "../ops/watchdog/calendar.mjs";
 import { slotFor } from "../ops/watchdog/policy.mjs";
 import { check, checkCache } from "../ops/watchdog/preflight.mjs";
 import { Slots, tick } from "../ops/watchdog/worker.mjs";
+import { serve, exchange } from "../ops/watchdog/exchange.mjs";
+import { createSzseRelay } from "../lib/szse-relay.mjs";
+import { fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
 
 const morning = Date.parse("2026-12-18T02:47:00Z"), evening = Date.parse("2026-12-18T15:47:00Z");
 const base = { id: 50139980942, head_branch: "master", run_attempt: 1, event: "schedule",
@@ -32,6 +35,7 @@ function fixture(options = {}) {
     assert.ok(init.signal instanceof AbortSignal);
     if (u.host === "li2396803.github.io") {
       assert.equal(init.headers.Authorization, undefined);
+      if (u.pathname === "/ebbflow/data/quality.json" && options.quality) return Response.json(options.quality);
       if (u.pathname === "/ebbflow/data/meta.json") return Response.json({ initialized: true,
         repo: "https://github.com/li2396803/ebbflow", lastTradeDate: date,
         range: { to: date, days: 1230 }, updatedAt: "2026-12-17T19:38:05.451Z", ...options.meta });
@@ -65,7 +69,7 @@ function fixture(options = {}) {
 }
 
 // 通过真实 SQLite 验证唯一键，模拟不同请求落到同一个 Durable Object。
-function registry(t) {
+function registry(t, upstream, clock = () => earlyTime) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const storage = { sql: { exec: (sql, ...args) => {
@@ -75,7 +79,8 @@ function registry(t) {
   return { idFromName: name => name, get: name => {
     assert.equal(name, "ebbflow");
     const slots = new Slots({ storage });
-    return { fetch: (url, opts) => slots.fetch(new Request(url, opts)) };
+    return { fetch: (url, opts) => upstream && !opts?.method
+      ? exchange(storage, new URL(url).pathname, clock(), upstream) : slots.fetch(new Request(url, opts)) };
   } };
 }
 
@@ -207,6 +212,9 @@ test("真实 SQLite 检查热缓存、日期、预算边界与缺失计数", t =
   }
   put("ts:calls:2026-12-18", 200);
   assert.doesNotThrow(() => read());
+  const early = { ...context, WATCHDOG_SLOT: "2026-12-18:early" };
+  assert.doesNotThrow(() => checkCache(early, earlyTime, file));
+  assert.throws(() => checkCache(early, earlyTime + 61 * 60000, file), /expired/);
   assert.throws(() => read({ MATCHED_CACHE: "old" }), /missing/);
   assert.throws(() => read({ RUNS_TODAY: "" }), /budget/);
   assert.throws(() => read({ EXPECTED_UPDATED: "2026-12-17T00:30:00Z" }), /cold/);
@@ -220,4 +228,182 @@ test("工作流保留手动入口、串行锁和原有限额，补偿检查位�
     "cache-matched-key", "workflow_dispatch:", "needs.update.result == 'success'"]) assert.ok(workflow.includes(key));
   assert.ok(workflow.indexOf("preflight.mjs cache") > 0 && workflow.indexOf("preflight.mjs cache") < workflow.indexOf("await update("));
   for (const key of ['DISPATCH_ENABLED = "false"', "47 2 * * MON-SAT", "47 15 * * MON-FRI"]) assert.ok(cfg.includes(key));
+});
+
+const earlyTime = Date.parse("2026-12-18T01:07:00Z");
+const date = "2026-12-17";
+const path = "/v1/szse/" + date + "/";
+const relaySettings = {
+  EBBFLOW_RELAY_ORIGIN: "https://ebbflow-watchdog.test.workers.dev",
+  EBBFLOW_RELAY_TOKEN: "a1".repeat(32),
+};
+const readArchive = ext => readFileSync(new URL("../data/szse/raw/" + date + "." + ext, import.meta.url));
+const mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+const metadata = readArchive("metadata.json"), report = readArchive("xlsx");
+const rows = Array.from({ length: 100 }, (_, i) => ({ STAT_DATE: date, SEC_CODE: "51" + (1000 + i), TOT_VOL: "1,240.50" }));
+
+function upstreamFixture(modify = () => {}) {
+  const calls = [];
+  const upstream = async (url, opts) => {
+    calls.push({ url, opts });
+    const sse = new URL(url).host === "query.sse.com.cn";
+    const binary = new URL(url).searchParams.get("SHOWTYPE") === "xlsx";
+    const reply = modify({ sse, binary, url, opts });
+    if (reply) return reply;
+    if (sse) return Response.json({ result: rows });
+    return binary ? new Response(report, { headers: { "Content-Type": mime + ";charset=GBK" } }) : new Response(metadata);
+  };
+  return { calls, upstream };
+}
+
+test("允许同库 Pages 重建，仍拒绝更新时间不属于实际运行及未来构站", async () => {
+  const last = { at: "2026-12-18T00:35:00Z" };
+  assert.equal(await tick(morning, {}, morning, fixture({ last }).request), "would-dispatch");
+  for (const bad of [
+    { last, meta: { updatedAt: "2026-12-17T19:42:00Z" } },
+    { last: { at: "2026-12-18T02:49:00Z" } },
+    { last: { at: "2026-12-17T19:37:00Z" } },
+  ]) await assert.rejects(tick(morning, {}, morning, fixture(bad).request), /untrusted-publication/);
+});
+
+test("提前检查默认关闭，站点已达标、任务在跑或预算未知时不访问交易所", async t => {
+  const upstream = upstreamFixture(), setup = { ...enabled, SLOTS: registry(t, upstream.upstream) };
+  for (const time of [earlyTime, earlyTime + 1200000, earlyTime + 2400000]) {
+    assert.equal(await tick(time, setup, time, fixture().request), "outside-check");
+    assert.equal(await tick(time, { ...setup, EARLY_ENABLED: "true" }, time, fixture({ date }).request), "target-published");
+    assert.equal(await tick(time, { ...setup, EARLY_ENABLED: "true" }, time,
+      fixture({ runs: [{ ...base, status: "queued" }] }).request), "active-run");
+  }
+  assert.equal(upstream.calls.length, 0);
+});
+
+test("09:07 沪深均已发布才派发，三次提前检查与 10:47 共用一个持久占位", async t => {
+  const f = fixture(), { upstream, calls } = upstreamFixture();
+  const settings = { ...enabled, EARLY_ENABLED: "true", SLOTS: registry(t, upstream) };
+  assert.equal(await tick(earlyTime, { ...settings, DISPATCH_ENABLED: "false" }, earlyTime, f.request), "would-dispatch");
+  assert.equal(f.sent.length, 0);
+  for (const time of [earlyTime, earlyTime + 1200000, earlyTime + 2400000, morning]) {
+    assert.equal(await tick(time, settings, time, f.request), time === earlyTime ? "dispatched" : "already-reserved");
+  }
+  assert.deepEqual(f.sent, [{ ref: "master", inputs: { lookback: "15", watchdog_slot: "2026-12-18:early" } }]);
+  assert.equal(calls.length, 3);
+  for (const { url, opts } of calls) {
+    const source = new URL(url);
+    assert.ok(["https://query.sse.com.cn", "https://www.szse.cn"].includes(source.origin));
+    assert.equal(source.searchParams.get("STAT_DATE") || source.searchParams.get("txtStart"), date);
+    assert.equal(opts.redirect, "manual");
+    assert.equal(opts.headers.Authorization, undefined);
+    assert.equal(opts.headers.Cookie, undefined);
+  }
+});
+
+test("沪深任一源缺失、日期错配、页面截断、非报表或跳转均保留后续补偿", async t => {
+  for (const invalid of [
+    ({ sse }) => sse && Response.json({ result: rows.slice(0, 99) }),
+    ({ sse }) => sse && Response.json({ result: rows.map(row => ({ ...row, STAT_DATE: "2026-12-16" })) }),
+    ({ sse }) => !sse && new Response(metadata.toString().replaceAll(date, "2026-12-16")),
+    ({ sse }) => !sse && new Response(null, { status: 302 }),
+    ({ binary }) => binary && new Response("<html>", { headers: { "Content-Type": mime } }),
+    ({ binary }) => binary && new Response(report, { headers: { "Content-Type": "text/html" } }),
+    ({ binary }) => binary && new Response(new Uint8Array(530000), { headers: { "Content-Type": mime } }),
+  ]) {
+    const f = fixture(), { upstream } = upstreamFixture(invalid);
+    const settings = { ...enabled, EARLY_ENABLED: "true", SLOTS: registry(t, upstream) };
+    assert.equal(await tick(earlyTime, settings, earlyTime, f.request), "exchange-pending");
+    assert.equal(await tick(morning, settings, morning, f.request), "dispatched");
+    assert.equal(f.sent[0].inputs.watchdog_slot, "2026-12-18:am");
+  }
+});
+
+test("提前调度经 Actions 锁复核后只可在 09:07–10:07 抓取", async () => {
+  const now = "2026-12-18T01:07:00Z";
+  const current = { ...instance, created_at: now, updated_at: now };
+  const f = fixture({ runs: [current, base] });
+  const params = { ...env, WATCHDOG_SLOT: "2026-12-18:early" };
+  assert.equal((await check(params, earlyTime, f.request)).run, true);
+  await assert.rejects(check(params, earlyTime + 61 * 60000, f.request), /expired/);
+  await assert.rejects(check(params, earlyTime - 60000, f.request));
+  await assert.rejects(check({ ...params, ENABLED: "" }, earlyTime, f.request), /unauthorized/);
+});
+
+test("目标日达到且沪深官方和质量已确认时跳过原生早间，否则照常补齐", async () => {
+  const run = { ...base, event: "workflow_dispatch", display_title: "Data update · watchdog 2026-12-18:early",
+    created_at: "2026-12-18T01:07:03Z", updated_at: "2026-12-18T01:14:00Z" };
+  const options = { runs: [run], date, meta: { updatedAt: "2026-12-18T01:09:00Z" }, last: { at: "2026-12-18T01:13:00Z" } };
+  const quality = { generatedAt: "2026-12-18T01:12:00Z", summary: { ok: true }, detail: {
+    days: [{ date, perSource: { sse: { codes: 746 }, szse: { codes: 784, validation: { status: "ok" } } } }],
+  } };
+  const shouldRun = async patch => (await check(native, morning, fixture({ ...options, quality, ...patch }).request)).run;
+  assert.equal(await shouldRun({}), false);
+  assert.equal(await shouldRun({ date: "2026-12-16" }), true);
+  assert.equal(await shouldRun({ quality: null }), true);
+  assert.equal(await shouldRun({ quality: { ...quality, generatedAt: "2026-12-17T19:38:00Z" } }), true);
+  quality.detail.days[0].perSource.szse.validation.status = "incomplete";
+  assert.equal(await shouldRun({}), true);
+});
+
+test("非授权、中转关闭、非法 URL、日期和方法不接触上游", async t => {
+  const { calls, upstream } = upstreamFixture();
+  const settings = { ...relaySettings, SLOTS: registry(t, upstream) };
+  const get = (route = path + "metadata.json", opts = {}, secret = settings.EBBFLOW_RELAY_TOKEN) =>
+    new Request(settings.EBBFLOW_RELAY_ORIGIN + route, { headers: { Authorization: "Bearer " + secret }, ...opts });
+  for (const request of [
+    get(undefined, { method: "POST" }), get(undefined, { headers: {} }), get(undefined, {}, "a".repeat(64)),
+    get("/sse/2026-12-17"), get(path + "metadata.json?url=https://example.org"), get(path + "index"),
+    ...["2026-12-18", "2026-12-19", "2026-12-13", "2026-02-30", "2026-12-03", "2025-12-17"].map(
+      d => get("/v1/szse/" + d + "/report.xlsx")),
+  ]) assert.equal((await serve(request, settings, earlyTime)).status, 404);
+  assert.equal((await serve(get(), {}, earlyTime)).status, 404);
+  assert.equal((await serve(get(), settings, earlyTime - 480000)).status, 404);
+  assert.equal(calls.length, 0);
+});
+
+test("实际深市首页与 XLSX 经中转完整重放，缓存原始时刻且不泄露密钥", async t => {
+  const { calls, upstream } = upstreamFixture();
+  const settings = { ...relaySettings, SLOTS: registry(t, upstream) };
+  const client = async (url, opts) => serve(new Request(url, opts), settings, earlyTime);
+  const relay = createSzseRelay(relaySettings, client, () => earlyTime + 2 * 60000);
+  for (let i = 0; i < 2; i++) {
+    const verified = await fetchVerifiedSzseReport(date, { relay });
+    assert.equal(verified.count, 784);
+    assert.equal(verified.rawSha256, JSON.parse(readArchive("receipt.json")).sha256);
+    assert.equal(verified.transport, "cloudflare");
+    assert.equal(Date.parse(verified.fetchedAt), earlyTime);
+  }
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(({ url }) => new URL(url).origin === "https://www.szse.cn"));
+  assert.ok(!JSON.stringify(calls).includes(relaySettings.EBBFLOW_RELAY_TOKEN));
+});
+
+test("中转凭据只发给专用 HTTPS Worker，拒绝跳转、超期缓存、空密钥及非 XLSX", async () => {
+  assert.equal(createSzseRelay({}), null);
+  for (const origin of ["", "https://abc.test.workers.dev", "http://ebbflow-watchdog.test.workers.dev",
+    relaySettings.EBBFLOW_RELAY_ORIGIN + ".example.org", relaySettings.EBBFLOW_RELAY_ORIGIN + "/"]) {
+    assert.throws(() => createSzseRelay({ ...relaySettings, EBBFLOW_RELAY_ORIGIN: origin }), { code: "RELAY_CONFIG" });
+  }
+  assert.throws(() => createSzseRelay({ ...relaySettings, EBBFLOW_RELAY_TOKEN: "" }), { code: "RELAY_CONFIG" });
+  for (const status of [302, 403, 429, 500, 200]) {
+    let calls = 0;
+    const relay = createSzseRelay(relaySettings, async (url, opts) => {
+      calls++;
+      assert.equal(url, relaySettings.EBBFLOW_RELAY_ORIGIN + path + "metadata.json");
+      assert.equal(opts.redirect, "manual");
+      return new Response(metadata, { status, headers: { "Content-Type": "application/json",
+        "X-Ebbflow-Captured-At": new Date(earlyTime - 600000).toISOString() } });
+    }, () => earlyTime);
+    await assert.rejects(fetchVerifiedSzseReport(date, { relay }), { code: status === 200 ? "RELAY_INVALID_TIME" : "RELAY_HTTP" });
+    assert.equal(calls, 1);
+  }
+});
+
+test("交易所拒绝或限流会暂停一小时，不能换文件或日期重试", async t => {
+  for (const status of [401, 403, 429]) {
+    const { calls, upstream } = upstreamFixture(() => new Response(null, { status }));
+    const stub = registry(t, upstream).get("ebbflow");
+    assert.equal((await stub.fetch("https://slots.internal" + path + "metadata.json")).status, status);
+    for (const next of [path + "report.xlsx", path.replace(date, "2026-12-16") + "metadata.json"]) {
+      assert.equal((await stub.fetch("https://slots.internal" + next)).status, 429);
+    }
+    assert.equal(calls.length, 1);
+  }
 });

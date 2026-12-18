@@ -37,7 +37,7 @@ jobs:
         run: |
           args=(--output .run/szse-probe)
           if [ -n "$PROBE_DATE" ]; then args+=(--date "$PROBE_DATE"); fi
-          node scripts/probe-szse-report.mjs "${args[@]}"
+          node --network-family-autoselection-attempt-timeout=3500 scripts/probe-szse-report.mjs "${args[@]}"
       - name: Record actual source availability
         if: always()
         run: |

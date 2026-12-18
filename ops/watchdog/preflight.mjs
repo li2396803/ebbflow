@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { inspect, slotFor, coveredByWatchdog, repo } from "./policy.mjs";
+import { inspect, slotFor, coveredByWatchdog, inWindow, repo } from "./policy.mjs";
 
 export async function check(env, now = Date.now(), request = fetch) {
   if (env.WATCHDOG_SLOT) {
@@ -30,7 +30,7 @@ export async function check(env, now = Date.now(), request = fetch) {
 
 export function checkCache(env, now = Date.now(), file = "data/etf.db") {
   const slot = slotFor(now, env.WATCHDOG_SLOT.split(":")[1]);
-  if (slot.key !== env.WATCHDOG_SLOT || now > slot.start + 90 * 60000 || now < slot.start + 30 * 60000 ||
+  if (slot.key !== env.WATCHDOG_SLOT || !inWindow(slot, now) ||
       !/^etf-db-v3-\d+$/.test(env.EXPECTED_CACHE) || env.MATCHED_CACHE !== env.EXPECTED_CACHE) {
     throw Error("expired-or-missing-cache");
   }
