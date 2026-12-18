@@ -13,6 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
+      - name: 校验回补天数
+        shell: bash
+        env:
+          DAYS: ${{ inputs.days || '0' }}
+        run: |
+          if [[ ! "$DAYS" =~ ^[0-9]{1,9}$ ]]; then
+            echo "::error::请输入非负整数天数，0 表示全部可疑日"
+            exit 1
+          fi
+          echo "BACKFILL_DAYS=$DAYS" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: "22" }
@@ -33,7 +43,7 @@ jobs:
           TUSHARE_MAX_CALLS_PER_RUN: "6000"
           TUSHARE_DAILY_BUDGET: "60000"
           TUSHARE_RPM: "180"
-        run: node scripts/backfill-nav.mjs --days "${{ inputs.days || 0 }}"
+        run: node scripts/backfill-nav.mjs --days "$BACKFILL_DAYS"
       - name: 重算并提交
         env:
           TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -48,6 +58,9 @@ jobs:
           '
           npm run build
       - run: node scripts/check-publication.mjs
+      - name: 检验 SQLite 主文件能独立恢复
+        if: success() && github.ref == 'refs/heads/master'
+        run: node scripts/checkpoint-cache.mjs
       - name: 提交数据
         run: |
           git config user.name "ebbflow-bot"

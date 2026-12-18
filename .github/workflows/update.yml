@@ -257,7 +257,7 @@ jobs:
               console.error("更新被互斥锁跳过（" + r.skipped + "），视为失败");
               process.exit(1);
             }
-          ' 2>&1 | tee "$RUNNER_TEMP/update.log"
+          '
 
       - name: 校验前端产物
         shell: bash
@@ -308,22 +308,6 @@ jobs:
             exit 1
           fi
 
-      # WAL 模式下最新事务可能还留在 data/etf.db-wal 里；不 checkpoint 就只缓存主文件会丢数据
-      - name: checkpoint WAL（保证缓存的是完整数据库）
-        if: success()
-        run: |
-          if [ -f data/etf.db ]; then
-            node -e '
-              const { DatabaseSync } = require("node:sqlite");
-              const db = new DatabaseSync("data/etf.db");
-              db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-              db.close();
-              console.log("wal_checkpoint(TRUNCATE) ok");
-            '
-          else
-            echo "没有 data/etf.db，跳过"
-          fi
-
       - name: 看看改了什么
         run: |
           git status --porcelain
@@ -353,6 +337,11 @@ jobs:
           args=()
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then args+=(--requested); fi
           node scripts/check-publication.mjs "${args[@]}"
+
+      # 对账和构站结束后才可合并 WAL，校验失败时不提交或保存新缓存。
+      - name: 检验 SQLite 主文件能独立恢复
+        if: success() && github.ref == 'refs/heads/master'
+        run: node scripts/checkpoint-cache.mjs
 
       # 只提交站点与载荷 JSON。data/etf.db、data/shares/、data/lastrun.json 都在 .gitignore 里。
       # 这里故意写显式文件名而不用 data/*.json：shell 会先把 data/*.json 展开成真实文件名
@@ -417,7 +406,10 @@ jobs:
 
       - name: 生成 Cloudflare 页面资源校验清单
         if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master'
-        run: node ops/pages/build-shell.mjs site
+        run: |
+          node ops/pages/build-shell.mjs site
+          python3 ops/backup/site-archive.py build site
+          python3 ops/backup/site-archive.py verify site/ebbflow-public.zip
 
       # 把构建好的静态站点打成可下载产物：从 Actions 页面下载 zip 即可离线打开/托管
       - name: 上传站点产物
@@ -447,14 +439,12 @@ jobs:
           path: data/etf.db
           key: etf-db-v3-${{ github.run_id }}
 
-      - name: 上传更新日志（失败时）
+      # 仅保留 GitHub 脱敏的作业日志，不把原始请求或错误日志打包成可下载的产物。
+      - name: 记录失败阶段
         if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: update-log
-          path: ${{ runner.temp }}/update.log
-          if-no-files-found: ignore
-          retention-days: 7
+        env:
+          UPDATE_RESULT: ${{ steps.exchange_update.outcome }}
+        run: echo "更新作业未完成，增量更新步骤结果为 ${UPDATE_RESULT:-unknown}。请检查失败步骤。" >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
     needs: update

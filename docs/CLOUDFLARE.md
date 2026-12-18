@@ -25,6 +25,7 @@
 ```sh
 node ops/pages/test-shell.mjs release
 node ops/pages/test-data.mjs release
+node ops/pages/test-guard.mjs release
 node ops/pages/package-pages.mjs release
 npx wrangler@4.175.0 pages deploy release --project-name ebbflow --branch data-verify
 ```
@@ -32,3 +33,22 @@ npx wrangler@4.175.0 pages deploy release --project-name ebbflow --branch data-v
 在预览地址检查首页、两套 data/meta 清单、交易轴和分片哈希。通过后，将上面最后一条命令中的 data-verify 改为 master。回滚可在 Cloudflare Pages 的部署记录中选择上一份稳定生产版本。若故障来自源站内容，先修复源站或单独部署已验证的纯静态产物。
 
 交易日历只使用交易所公告确认的日期。跨年时保留旧年份并追加新区间，校验跨年上一交易日，再重新部署 Worker；常规定时更新独立保留。
+
+## 加速和公开站点防护
+
+与本次 Pages 快照相同的静态文件按本地摘要读取。首页和 Service Worker 使用 `no-cache`，清单使用 `no-store`，带内容哈希的 JS、CSS 缓存七天，带完整 SHA-256 版本号的普通数据分片缓存三天。缺少有效摘要的请求不能用来覆盖已确认版本。源站读失败时，清单或分片短暂停止回源。应用更新以实际边缘节点和到访时间为准。
+
+动态回复和静态回退分别应用安全响应头。页面禁止嵌套和插件，只允许同源脚本和构建时或新版首页验收时计算的内联脚本摘要。ECharts 需要内联样式。公开读取路径仅接收 GET 和 HEAD。版本参数冲突返回 400，摘要不符返回 409。Cloudflare 管理 pages.dev 的平台级防护。本项目没有自定义域名的分区 WAF 或逐 IP 限流。公开快照不应包含任何需要登录的内容。
+
+## 两种恢复检查
+
+- 更新或手动回补完成后，先合并 WAL 日志，再把 SQLite 主文件单独复制到新目录，检查其结构、关键表和三个汇总表末日。失败时不保存该轮缓存。同仓库 PR 可以在只读作业中使用现有缓存演练，不回写原缓存。数据库缓存可能过期，无法用公开站点包恢复原始数据库。
+- 正式发布时，`ops/backup/site-archive.py` 仅收取公开网页和白名单数据，逐项核对两套清单与交易轴，生成 `ebbflow-public.zip` 及 `ebbflow-backup.json`，在临时目录解压核验。ZIP 不能超过 4 MiB，解压上限 32 MiB。归档不含 SQLite、密钥、原始抓取日志或 Worker 代码。文件日期以各期数据为准。
+
+### 站点备份与恢复
+
+`ebbflow-archive` 仅有定时入口。模块为 `ops/backup/worker.mjs`，兼容日期为 2026-06-01。将私有 KV 命名空间 `ebbflow-public-archive` 绑定为 `ARCHIVE`。关闭 workers.dev 与预览入口。Cron 使用 UTC 的 `4,14,24,34,44,54 * * * *`。定时器从固定 GitHub Pages 地址读取版本，遇到同一天相同的已备份摘要就跳过下载，发现更新时核对两套清单及 ZIP 大小和 SHA-256。通过后按北京时间上午、下午分别保存该时段最新的成功版本，每份保存 35 天。KV 跨区域同步有延迟。校验失败时保留已有备份，查看 Worker 日志并核对下一次结果。
+
+1. 在 KV 中查看 `latest.json` 的 key 字段，或选择 `release/YYYY-MM-DD/am.zip`、`pm.zip`。从同一个版本下载 ZIP 原始字节和该键的 metadata，分别保存为 `ebbflow-public.zip` 和 `ebbflow-backup.json`。若从 latest.json 取清单，移除额外的 key 和 savedOn 字段。先复核交易日和发布来源。摘要只证明完整性。
+2. 运行 `python3 ops/backup/site-archive.py verify ebbflow-public.zip`。仅在验证成功后解压到新的空目录。按上方步骤重新打包 Pages，在独立预览域检查日期、CSP、图表和文件摘要，成功后再切换正式版。外部数据故障时也可回滚到已知可用的 Pages 部署。
+3. 修改公开页面后由 GitHub Actions 构建，Cloudflare 站点会按需跟随。更新 Pages 函数、定时 Worker 或 Cloudflare 独立静态快照时需要另行部署相应代码。不要向公开仓库提交 Cloudflare 登录文件。

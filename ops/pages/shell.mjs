@@ -1,6 +1,8 @@
 // Only publish a new entrypoint after the complete shell has passed SHA-256 checks.
 // GitHub Pages is the trusted publisher. Digests detect incomplete deployments.
 const shellOrigin = "https://li2396803.github.io/ebbflow/";
+// Replaced only by the Pages packager. Local files are part of the same immutable deployment.
+const bakedShell = null;
 const shellTypes = {html:"text/html; charset=utf-8", js:"text/javascript; charset=utf-8",
   css:"text/css; charset=utf-8", webmanifest:"application/manifest+json", png:"image/png",
   jpg:"image/jpeg",jpeg:"image/jpeg",svg:"image/svg+xml",webp:"image/webp",woff:"font/woff",woff2:"font/woff2"};
@@ -38,9 +40,16 @@ async function stageShell(prefix,cache,old) {
     if (release.project!=="ebbflow"|| !Number.isSafeInteger(release.builtAt)||
         release.builtAt>Date.now()+300000 || release.builtAt<(old?.builtAt||0)) throw Error("shell-date");
     if (!old || entries.some(([k,d])=>old.files[k]!==d)) {
-      // At most 15 files. No activation if any transfer, digest, or cache write fails.
+      // Same bytes as our own deployment never need an upstream transfer. A reused
+      // cached file is valid only if the previous manifest pinned this exact digest.
       for(let i=0;i<entries.length;i+=5)await Promise.all(entries.slice(i,i+5).map(async ([k,d])=>{
-        if (hashedShellPath.test(k)&&old?.files[k]&&old.files[k]!==d)throw Error("shell-name-reused");
+        if (hashedShellPath.test(k)&&[bakedShell,old].some(v=>v?.files[k]&&v.files[k]!==d))throw Error("shell-name-reused");
+        if (bakedShell?.files[k]===d) return;
+        if (old?.files[k]===d && i<10) {
+          // Limit extra cache reads to ten for the free subrequest budget.
+          const hit=await cache.match(shellKey(prefix,k,d));
+          if(hit){hit.body?.cancel().catch(()=>{});return}
+        }
         const b=await shellRead(k,d,2097152,c.signal);
         if(await shellDigest(b)!==d)throw Error("shell-digest");
         await cache.put(shellKey(prefix,k,d),new Response(b,{headers:{
@@ -57,9 +66,11 @@ export async function serveShell(request,env,ctx) {
   if (!["GET","HEAD"].includes(request.method))return new Response(null,{status:405,headers:{Allow:"GET, HEAD"}});
   if (!shellPath.test(k)) return env.ASSETS.fetch(request);
   const prefix=url.origin+"/__ef-shell1/",cache=caches.default;
+  const entry=k==="index.html"||k==="sw.js"||k==="manifest.webmanifest";
   try{
     let current=await (await cache.match(prefix+"current"))?.json();
-    if ((!current || Date.now()-current.checked>=180000) && (k==="index.html"||k==="sw.js"||!current)){
+    // No arbitrary asset request may stage an entire release on a cold edge.
+    if (entry && (!current || Date.now()-current.checked>=180000)){
       let update=shellUpdates.get(prefix);
       if(!update && !await cache.match(prefix+"backoff")){
         update=stageShell(prefix,cache,current).catch(async()=>{
@@ -71,11 +82,14 @@ export async function serveShell(request,env,ctx) {
       if(!current)current=await update;
       else if(update)ctx.waitUntil(update);
     }
+    current ||= bakedShell;
     const d=current?.files[k];
     // An open tab may still need an older content-named chunk.
     if (d || hashedShellPath.test(k)) {
       const key=shellKey(prefix,k,d);
-      let res=await cache.match(key);
+      const local=d && bakedShell?.files[k]===d;
+      let res=local ? await env.ASSETS.fetch(new Request(url.origin+(k==="index.html"?"/":"/"+k))) : await cache.match(key);
+      if(local && res.status!==200) return env.ASSETS.fetch(request);
       if(!res&&d){
         const b=await shellRead(k,d,2097152,AbortSignal.timeout(5000));
         if(await shellDigest(b)!==d)throw Error("shell-evicted");
