@@ -30,6 +30,7 @@ jobs:
         if: steps.snapshot.outputs.cache-matched-key
         run: |
           node scripts/check-db.mjs data/etf.db
+          node --network-family-autoselection-attempt-timeout=3500 scripts/probe-nav.mjs
           node --input-type=module - <<'JS'
           import { openDb } from "./lib/db.mjs";
           import { rebuild } from "./lib/pipeline.mjs";
