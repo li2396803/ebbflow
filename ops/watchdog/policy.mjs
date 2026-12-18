@@ -44,7 +44,7 @@ function headers(token) {
 async function read(url, token, request) {
   const response = await request(url, {
     headers: url.startsWith(api) ? headers(token) : { Accept: "application/json" },
-    redirect: "error", signal: AbortSignal.timeout(6000),
+    redirect: "manual", signal: AbortSignal.timeout(6000),
   });
   if (response.status !== 200) throw Error("read-failed-" + response.status);
   return response.json();
@@ -131,7 +131,7 @@ export async function inspect(slot, now, token, request = fetch, ownId = null) {
 export async function dispatch(slot, token, request = fetch) {
   const r = await request(workflow + "dispatches", {
     method: "POST", headers: { ...headers(token), "Content-Type": "application/json" },
-    redirect: "error", signal: AbortSignal.timeout(8000),
+    redirect: "manual", signal: AbortSignal.timeout(8000),
     body: JSON.stringify({ ref: "master", inputs: { lookback: "15", watchdog_slot: slot.key } }),
   });
   if (![200, 204].includes(r.status)) throw Error("dispatch-unconfirmed");
