@@ -1,0 +1,19 @@
+name = "ebbflow-watchdog"
+main = "worker.mjs"
+compatibility_date = "2026-06-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+DISPATCH_ENABLED = "false"
+
+[triggers]
+crons = ["47 2 * * MON-SAT", "47 15 * * MON-FRI"]
+
+[[durable_objects.bindings]]
+name = "SLOTS"
+class_name = "Slots"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Slots"]

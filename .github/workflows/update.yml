@@ -4,23 +4,27 @@
 #   · schedule           工作日 UTC 15:17（北京时间 23:17）+ 周一至周六 UTC 02:17（北京时间 10:17）
 #   · workflow_dispatch  手动，可选 lookback（上交所回溯天数）
 #
-# 产物：site/ 下的静态站点 + site/data/*.json（会被自动提交回仓库）；
+# 产物：site/ 静态站点，site/data/*.json 随 Pages 产物发布，不提交回仓库；
 #       data/etf.db 不进 git，用 actions/cache 在两次运行之间传递。
 #
 # 注意：本仓库不产出 data/shares/（旧版每日原始快照），也不提交 data/etf.db —— 两者都已在 .gitignore 里。
 name: Daily data update
-run-name: "Data update · ${{ github.event.schedule || github.event_name }}"
+run-name: "Data update · ${{ github.event.schedule || (inputs.watchdog_slot && format('watchdog {0}', inputs.watchdog_slot)) || github.event_name }}"
 
 on:
   schedule:
     # 两家交易所的发布节奏不同（越接近官方口径越好）：
     #   · 上交所：T+1 日 08:00 前后发布当日份额 → 上午 10:17 补全，保留发布缓冲
-    #   · 深交所：当日约 21:00 就有最新快照 → 晚间先预取，第二天早上正好被沪市数据“激活”
+    #   · 深交所当晚可能只有暂定值，T+1 再用有数据日期的官方历史报表复核
     # 更新幂等，多跑只会覆盖同样的值，不会重复计数。
     - cron: "17 15 * * 1-5"  # 周一~周五 23:17（北京）：晚间预取，避开整点
     - cron: "17 2 * * 1-6"   # 周一~周六 10:17（北京）：源数据通常已齐，避开 GitHub Actions 整点拥堵
   workflow_dispatch:
     inputs:
+      watchdog_slot:
+        description: "外部补偿专用。人工补数请留空"
+        required: false
+        type: string
       lookback:
         description: "上交所回溯天数（默认 15；调大可用于补漏跑的日子）"
         required: false
@@ -39,7 +43,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  preflight:
+    name: 检查补偿时段和运行状态
+    if: inputs.watchdog_slot || (github.event_name == 'schedule' && vars.EBBFLOW_WATCHDOG_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.guard.outputs.run }}
+      key: ${{ steps.guard.outputs.key }}
+      updated_at: ${{ steps.guard.outputs.updatedAt }}
+      runs_today: ${{ steps.guard.outputs.runsToday }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ENABLED: ${{ vars.EBBFLOW_WATCHDOG_ENABLED }}
+          WATCHDOG_SLOT: ${{ inputs.watchdog_slot }}
+          SCHEDULE: ${{ github.event.schedule }}
+          LOOKBACK: ${{ inputs.lookback }}
+        run: node ops/watchdog/preflight.mjs
+
   update:
+    needs: preflight
+    if: >-
+      (!cancelled()) &&
+      (needs.preflight.result == 'skipped' ||
+       (needs.preflight.result == 'success' && needs.preflight.outputs.run == 'true') ||
+       (github.event_name == 'schedule' && needs.preflight.result == 'failure'))
     name: 抓数 → 重算 → 构站 → 提交
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -107,10 +146,15 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WATCHDOG_SLOT: ${{ inputs.watchdog_slot }}
         run: |
           set -euo pipefail
           if [ -f data/etf.db ] && node scripts/check-db.mjs data/etf.db; then
             exit 0
+          fi
+          if [ -n "$WATCHDOG_SLOT" ]; then
+            echo "::error::补偿必须命中已验证缓存，禁止冷启动"
+            exit 1
           fi
           if [ -f data/etf.db ]; then
             echo "::warning::缓存数据库无效，将尝试种子"
@@ -134,6 +178,16 @@ jobs:
           else
             echo "::notice::没有可恢复的 data/etf.db，本次从空库开始（深市历史只能靠 Tushare 回补）"
           fi
+
+      - name: 补偿仅使用已验证的热缓存和剩余预算
+        if: inputs.watchdog_slot
+        env:
+          WATCHDOG_SLOT: ${{ inputs.watchdog_slot }}
+          MATCHED_CACHE: ${{ steps.db-restore.outputs.cache-matched-key }}
+          EXPECTED_CACHE: ${{ needs.preflight.outputs.key }}
+          EXPECTED_UPDATED: ${{ needs.preflight.outputs.updated_at }}
+          RUNS_TODAY: ${{ needs.preflight.outputs.runs_today }}
+        run: node ops/watchdog/preflight.mjs cache
 
       # 直接调用 scripts/update.mjs 导出的 update({lookback})：
       # npm run update 的 CLI 入口固定用默认 15 天，读不到 workflow_dispatch 的 lookback 输入。
@@ -335,7 +389,8 @@ jobs:
     concurrency:
       group: ebbflow-pages-deploy
       cancel-in-progress: false
-    if: github.ref == 'refs/heads/master'
+    if: >-
+      (!cancelled()) && needs.update.result == 'success' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

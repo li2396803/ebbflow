@@ -1,0 +1,223 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { mkdtempSync, rmSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { previous, trading } from "../ops/watchdog/calendar.mjs";
+import { slotFor } from "../ops/watchdog/policy.mjs";
+import { check, checkCache } from "../ops/watchdog/preflight.mjs";
+import { Slots, tick } from "../ops/watchdog/worker.mjs";
+
+const morning = Date.parse("2026-12-18T02:47:00Z"), evening = Date.parse("2026-12-18T15:47:00Z");
+const base = { id: 50139980942, head_branch: "master", run_attempt: 1, event: "schedule",
+  status: "completed", conclusion: "success", created_at: "2026-12-17T19:35:00Z", updated_at: "2026-12-17T19:41:00Z" };
+const token = "mock", enabled = { DISPATCH_ENABLED: "true", GITHUB_TOKEN: token };
+const instance = { id: 100, head_branch: "master", event: "workflow_dispatch", run_attempt: 1,
+  status: "in_progress", conclusion: null, created_at: "2026-12-18T02:47:00Z", updated_at: "2026-12-18T02:47:00Z" };
+const env = { ENABLED: "true", GITHUB_REPOSITORY: "li2396803/ebbflow", GITHUB_REF: "refs/heads/master",
+  GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_RUN_ATTEMPT: "1", GITHUB_RUN_ID: "100",
+  WATCHDOG_SLOT: "2026-12-18:am", LOOKBACK: "15", GH_TOKEN: token };
+const native = { ...env, GITHUB_EVENT_NAME: "schedule", SCHEDULE: "17 2 * * 1-6", WATCHDOG_SLOT: "" };
+
+// 元数据沿用 #78 站点产物格式，所有网络请求由本地函数接管。
+function fixture(options = {}) {
+  const date = options.date ?? "2026-12-16";
+  const runs = options.runs ?? [base];
+  const cache = { key: "etf-db-v3-50139980942", ref: "refs/heads/master", size_in_bytes: 100, ...options.cache };
+  const sent = [];
+  const request = async (url, init) => {
+    const u = new URL(url);
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal instanceof AbortSignal);
+    if (u.host === "li2396803.github.io") {
+      assert.equal(init.headers.Authorization, undefined);
+      if (u.pathname === "/ebbflow/data/meta.json") return Response.json({ initialized: true,
+        repo: "https://github.com/li2396803/ebbflow", lastTradeDate: date,
+        range: { to: date, days: 1230 }, updatedAt: "2026-12-17T19:38:05.451Z", ...options.meta });
+      if (u.pathname === "/ebbflow/data/lastrun.json") return Response.json({ lastTradeDate: date,
+        at: "2026-12-17T19:39:39.963Z", ...options.last });
+    }
+    assert.equal(u.host, "api.github.com");
+    if (u.pathname.endsWith("/dispatches")) {
+      assert.equal(init.method, "POST");
+      assert.equal(init.headers.Authorization, "Bearer mock");
+      sent.push(JSON.parse(init.body));
+      if (options.timeout) throw Error("timeout");
+      return new Response(null, { status: options.status ?? 204 });
+    }
+    assert.equal(init.method, undefined);
+    if (u.pathname.endsWith("/update.yml/runs")) {
+      if (u.searchParams.has("status")) {
+        const matches = [...runs, ...(options.older ?? [])].filter(r => r.status === u.searchParams.get("status"));
+        return Response.json({ total_count: matches.length, workflow_runs: matches.slice(0, 2) });
+      }
+      assert.equal(u.searchParams.get("per_page"), "100");
+      assert.match(u.searchParams.get("created"), /^>=/);
+      return Response.json({ workflow_runs: runs, total_count: options.total ?? runs.length });
+    }
+    if (u.pathname.endsWith("/jobs")) return Response.json({ jobs: [{ name: "抓数 → 重算 → 构站 → 提交",
+      conclusion: options.skipped && u.pathname.endsWith("/99/jobs") ? "skipped" : "success" }] });
+    if (u.pathname.endsWith("/caches")) return Response.json({ total_count: 1, actions_caches: [cache] });
+    throw Error("unexpected-request");
+  };
+  return { request, sent };
+}
+
+// 通过真实 SQLite 验证唯一键，模拟不同请求落到同一个 Durable Object。
+function registry(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const storage = { sql: { exec: (sql, ...args) => {
+    const rows = db.prepare(sql).all(...args);
+    return { toArray: () => rows };
+  } }, async sync() {} };
+  return { idFromName: name => name, get: name => {
+    assert.equal(name, "ebbflow");
+    const slots = new Slots({ storage });
+    return { fetch: (url, opts) => slots.fetch(new Request(url, opts)) };
+  } };
+}
+
+test("交易日历覆盖节假日、周末、周六早补与过期拒绝", () => {
+  assert.equal(previous("2026-10-08"), "2026-09-30");
+  assert.equal(previous("2026-02-24"), "2026-02-13");
+  assert.equal(trading("2026-10-10"), false);
+  assert.equal(slotFor(Date.parse("2026-12-19T02:47Z"), "am").target, "2026-12-18");
+  assert.equal(slotFor(Date.parse("2026-12-21T02:47Z"), "am").target, "2026-12-18");
+  assert.throws(() => slotFor(Date.parse("2026-12-20T02:47Z"), "am"), /outside/);
+  assert.throws(() => slotFor(Date.parse("2026-10-06T15:47Z"), "pm"), /outside/);
+  for (const date of ["2027-01-06", "2026-02-30", "2025-12-31"]) assert.throws(() => trading(date), /calendar/);
+  assert.throws(() => trading("2026-01-05", { from: "2026-01-01", through: "2026-01-31", closed: [] }));
+});
+
+test("默认只读、时间漂移、节后漏抓及晚间预取", async () => {
+  const f = fixture();
+  for (const value of [undefined, "false", true, "1"]) {
+    assert.equal(await tick(morning, { DISPATCH_ENABLED: value }, morning, f.request), "would-dispatch");
+  }
+  assert.equal(await tick(morning, enabled, morning + 16 * 60000, f.request), "outside-check");
+  assert.equal(await tick(evening, {}, evening, fixture({ date: "2026-12-17" }).request), "would-dispatch");
+  assert.equal(await tick(evening, enabled, evening, f.request), "backfill-required");
+  assert.deepEqual(f.sent, []);
+});
+
+for (const [label, options, reason] of [
+  ["目标已发布", { date: "2026-12-17" }, "target-published"],
+  ["较早发起的审批仍挂起", { older: [{ id: 301, status: "waiting" }] }, "active-run"],
+  ["已有任务", { runs: [base, instance] }, "active-run"],
+  ["其他分支已排队", { runs: [base, { ...instance, status: "queued", head_branch: "feature" }] }, "active-run"],
+  ["失败后预算未知", { runs: [{ ...base, conclusion: "failure" }] }, "no-successful-baseline"],
+  ["本时段已执行", { runs: [{ ...base, updated_at: "2026-12-18T02:22:00Z" }] }, "ran-recently"],
+  ["缓存不匹配", { cache: { key: "old" } }, "missing-cache"],
+  ["运行页截断", { total: 102 }, /incomplete/],
+  ["运行状态缺失", { runs: [{ ...base, conclusion: null }] }, /invalid-run/],
+  ["站点时间不对应", { meta: { updatedAt: "2026-12-16T18:30:00Z" } }, /untrusted/],
+  ["站点日期不一致", { last: { lastTradeDate: "2026-12-17" } }, /untrusted/],
+  ["缺少来源", { meta: { initialized: false } }, /untrusted/],
+]) test(label + "时不触发", async () => {
+  const f = fixture(options);
+  const action = tick(morning, enabled, morning, f.request);
+  if (typeof reason === "string") assert.equal(await action, reason);
+  else await assert.rejects(action, reason);
+  assert.equal(f.sent.length, 0);
+});
+
+test("并发检查、重启与重复触发只允许一次真实占位", async t => {
+  const f = fixture(), settings = { ...enabled, SLOTS: registry(t) };
+  const fire = () => tick(morning, settings, morning, f.request);
+  assert.deepEqual((await Promise.all([fire(), fire()])).sort(), ["already-reserved", "dispatched"]);
+  assert.equal(await fire(), "already-reserved");
+  assert.deepEqual(f.sent, [{ ref: "master", inputs: { lookback: "15", watchdog_slot: env.WATCHDOG_SLOT } }]);
+});
+
+test("超时、服务端错误都保留占位，状态不明时不重发", async t => {
+  for (const options of [{ timeout: true }, { status: 500 }]) {
+    const f = fixture(options), settings = { ...enabled, SLOTS: registry(t) };
+    await assert.rejects(tick(morning, settings, morning, f.request));
+    assert.equal(await tick(morning, settings, morning, f.request), "already-reserved");
+    assert.equal(f.sent.length, 1);
+  }
+});
+
+test("读取失败、凭据或持久化绑定缺失时停止", async () => {
+  const f = fixture();
+  await assert.rejects(tick(morning, enabled, morning, async () => new Response(null, { status: 403 })), /read-failed/);
+  await assert.rejects(tick(morning, enabled, morning, async () => { throw Error("network"); }), /network/);
+  await assert.rejects(tick(morning, enabled, morning, f.request), /missing-binding/);
+  assert.equal(f.sent.length, 0);
+});
+
+test("进入串行队列后复查状态和开关，手动补数不受影响", async () => {
+  const f = fixture({ runs: [base, instance] });
+  assert.equal((await check(env, morning, f.request)).run, true);
+  await assert.rejects(check(env, morning, fixture().request), /current-run/);
+  const waiting = { ...instance, id: 200, status: "pending", event: "schedule" };
+  assert.equal((await check(env, morning, fixture({ runs: [base, instance, waiting] }).request)).run, false);
+  for (const override of [{ ENABLED: "" }, { GITHUB_REF: "refs/heads/else" }, { GITHUB_RUN_ATTEMPT: "2" }, { LOOKBACK: "30" }]) {
+    await assert.rejects(check({ ...env, ...override }, morning, f.request), /unauthorized/);
+  }
+  await assert.rejects(check(env, morning + 61 * 60000, f.request), /expired/);
+  assert.equal((await check({ ...env, WATCHDOG_SLOT: "", LOOKBACK: "30" }, morning, f.request)).run, true);
+  assert.equal((await check(native, morning, async () => { throw Error("network"); })).run, true);
+});
+
+test("凌晨迟到的晚间 cron 仅在同轮预取已成功时跳过，不要求 T 日完整", async () => {
+  const now = Date.parse("2026-12-17T20:00Z");
+  const run = { ...base, event: "workflow_dispatch", display_title: "Data update · watchdog 2026-12-17:pm",
+    created_at: "2026-12-17T15:47:04Z", updated_at: "2026-12-17T15:52:00Z" };
+  const args = { ...native, SCHEDULE: "17 15 * * 1-5" };
+  const options = { runs: [run], meta: { updatedAt: "2026-12-17T15:49:30Z" }, last: { at: "2026-12-17T15:50:00Z" } };
+  assert.equal((await check(args, now, fixture(options).request)).run, false);
+  assert.equal((await check(args, now, fixture({ ...options, runs: [{ ...run, conclusion: "failure" }] }).request)).run, true);
+  assert.equal((await check(args, now, fixture().request)).run, true);
+});
+
+test("上午补偿成功但数据未达标时仍允许原生 cron", async () => {
+  const run = { ...base, event: "workflow_dispatch", display_title: "Data update · watchdog 2026-12-18:am",
+    created_at: "2026-12-18T02:47:04Z", updated_at: "2026-12-18T02:52:00Z" };
+  const options = { runs: [run], meta: { updatedAt: "2026-12-18T02:49:30Z" }, last: { at: "2026-12-18T02:50:00Z" } };
+  const now = morning + 5 * 3600000;
+  assert.equal((await check(native, now, fixture(options).request)).run, true);
+  assert.equal((await check(native, now, fixture({ ...options, date: "2026-12-17" }).request)).run, false);
+});
+
+test("上一时段迟到且跳过的 cron 不冒充最新有效构建", async () => {
+  const skipped = { ...base, id: 99, created_at: "2026-12-17T20:00:00Z", updated_at: "2026-12-17T20:01:00Z" };
+  const f = fixture({ runs: [skipped, base], skipped: true });
+  assert.equal(await tick(morning, {}, morning, f.request), "would-dispatch");
+});
+
+test("真实 SQLite 检查热缓存、日期、预算边界与缺失计数", t => {
+  const dir = mkdtempSync(join(tmpdir(), "ebbflow-watchdog-"));
+  const file = join(dir, "test.db"), db = new DatabaseSync(file);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true }); });
+  db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
+  const put = (key, value) => db.prepare("INSERT OR REPLACE INTO meta VALUES (?, ?)").run(key, JSON.stringify(value));
+  const context = { ...env, RUNS_TODAY: "1", MATCHED_CACHE: "etf-db-v3-42", EXPECTED_CACHE: "etf-db-v3-42",
+    EXPECTED_UPDATED: "2026-12-18T00:30:00Z" };
+  const read = overrides => checkCache({ ...context, ...overrides }, morning, file);
+  assert.throws(() => read(), /cold/);
+  put("updatedAt", context.EXPECTED_UPDATED);
+  put("historyComplete", "2026-12-12T18:00:00Z");
+  assert.throws(() => read(), /budget/);
+  for (const used of [201, -1, "1", 5000]) {
+    put("ts:calls:2026-12-18", used);
+    assert.throws(() => read(), /budget/);
+  }
+  put("ts:calls:2026-12-18", 200);
+  assert.doesNotThrow(() => read());
+  assert.throws(() => read({ MATCHED_CACHE: "old" }), /missing/);
+  assert.throws(() => read({ RUNS_TODAY: "" }), /budget/);
+  assert.throws(() => read({ EXPECTED_UPDATED: "2026-12-17T00:30:00Z" }), /cold/);
+});
+
+test("工作流保留手动入口、串行锁和原有限额，补偿检查位于抓取之前", () => {
+  const workflow = readFileSync(new URL("../.github/workflows/update.yml", import.meta.url), "utf8");
+  const cfg = readFileSync(new URL("../ops/watchdog/wrangler.toml", import.meta.url), "utf8");
+  for (const key of ["17 2 * * 1-6", "17 15 * * 1-5", "group: daily-data-update", "cancel-in-progress: false",
+    'TUSHARE_MAX_CALLS_PER_RUN: "4200"', 'TUSHARE_DAILY_BUDGET: "6000"', 'TUSHARE_RPM: "150"',
+    "cache-matched-key", "workflow_dispatch:", "needs.update.result == 'success'"]) assert.ok(workflow.includes(key));
+  assert.ok(workflow.indexOf("preflight.mjs cache") > 0 && workflow.indexOf("preflight.mjs cache") < workflow.indexOf("await update("));
+  for (const key of ['DISPATCH_ENABLED = "false"', "47 2 * * MON-SAT", "47 15 * * MON-FRI"]) assert.ok(cfg.includes(key));
+});
