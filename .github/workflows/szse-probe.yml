@@ -1,0 +1,56 @@
+name: SZSE official download diagnostic
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "交易日 YYYY-MM-DD；留空使用质量报告最新校验日"
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - "lib/szse-report.mjs"
+      - "scripts/probe-szse-report.mjs"
+      - ".github/workflows/szse-probe.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: One bounded official XLSX request (no database writes)
+        id: probe
+        continue-on-error: true
+        env:
+          PROBE_DATE: ${{ inputs.date }}
+        run: |
+          args=(--output .run/szse-probe)
+          if [ -n "$PROBE_DATE" ]; then args+=(--date "$PROBE_DATE"); fi
+          node scripts/probe-szse-report.mjs "${args[@]}"
+      - name: Record actual source availability
+        if: always()
+        run: |
+          if [ -f .run/szse-probe/result.json ]; then
+            cat .run/szse-probe/result.json >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Independently compare archived official reports with live Tushare
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        env:
+          TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+          TUSHARE_MAX_CALLS_PER_RUN: "12"
+        run: node scripts/verify-szse-recovery.mjs --output .run/szse-probe/cross-validation.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: szse-official-probe
+          path: .run/szse-probe/
+          if-no-files-found: warn

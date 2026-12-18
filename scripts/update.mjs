@@ -1,21 +1,22 @@
 // 增量更新：沪深交易所 + Tushare 三源合并 → 重算序列 → 重建站点
 //
 // 口径：小类值 = 成分 ETF 份额之和 ÷1e4（亿份）；9_债券 ×100（债券 ETF 面值 100 元）。
-// 优先级：交易所（官方披露）> Tushare（深市历史唯一来源 / 高精度参考）。
+// 优先级：经校验的交易所官方披露 > Tushare（历史回补 / 连续性兜底）。
 import fs from "node:fs";
 import path from "node:path";
-import { openDb, putShares, recordRun, metaSet, metaGet, dbStats, tradingDates, axisDiagnostics, dayCoverage, coverageBand } from "../lib/db.mjs";
-import { fetchSseDay, fetchSzseSnapshot, fetchSzseHistory, candidateDates, mapLimit, sourceDiagnostic } from "../lib/sources.mjs";
+import { openDb, putShares, recordRun, metaSet, metaGet, dbStats, tradingDates, axisDiagnostics, dayCoverage } from "../lib/db.mjs";
+import { fetchSseDay, candidateDates, mapLimit, sourceDiagnostic } from "../lib/sources.mjs";
 import { shareOnDate, navOnDate, hasToken, bindBudget, callStats } from "../lib/tushare.mjs";
 import { acquireLock, releaseLock, lockInfo } from "../lib/lock.mjs";
 import { assessDay, BAND } from "../lib/invariants.mjs";
 import { rebuild, refreshFunds, exportSeriesJson, ingestExchangeRange, ingestTushareRange, ingestTushareNav, ingestQuotes, detectShareEvents, etfCodes } from "../lib/pipeline.mjs";
-import { putEvents, markDaySource, fillFundNames, prevTradingDate } from "../lib/db.mjs";
+import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
 import { buildSite } from "../lib/build/site.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
-import { loadSzseFeeds } from "./szse-publish.mjs";
+import { loadVerifiedSzseFeeds } from "./szse-publish.mjs";
+import { recoverSzseOfficial } from "../lib/szse-recovery.mjs";
 
 const UNIVERSE = loadUniverse();
 const SUB = UNIVERSE.SUB;
@@ -124,7 +125,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   }
 
   const tTs0 = Date.now();
-  // 1) Tushare：全市场（沪深）最近交易日快照 —— 深市唯一来源，沪市用于补齐交易所缺口
+  // 1) Tushare：全市场（沪深）最近交易日快照，用于补齐交易所缺口与维持数据连续性。
   //    「有数据」≠「出齐了」：实测遇到过当天只返回 1 / 32 / 99 / 1775 行。
   //    判据：只数 ≥ max(冷启动下限, 近 20 个交易日中位数 × minRatio) 才算完整；
   //    未出齐的日子**不写库、不标 has_ts、不当作 anchor**（否则残缺日会进时间轴 → 假暴跌）。
@@ -159,12 +160,12 @@ async function run({ quiet = false, lookback = 15 } = {}) {
         if (navs.size) putNav(db, [...navs].map(([c, v]) => [c, d, v]));
         if (!quiet) log(`Tushare ${d}：份额 ${m.size} 只 / 净值 ${navs.size} 只（沪深全市场）`);
       }
-      if (!anchor) warn.push("Tushare 近 10 天没有一天出齐（或全部为空），深市数据本次无法更新");
+      if (!anchor) warn.push("Tushare 近 10 天没有一天出齐（或全部为空），本次未取得完整的 Tushare 基准");
     } catch (e) {
       warn.push(`Tushare 抓取失败：${String(e.message || e).slice(0, 90)}`);
     }
   } else {
-    warn.push("未配置 TUSHARE_TOKEN：深市数据不可用，仅能更新沪市");
+    warn.push("未配置 TUSHARE_TOKEN：Tushare 回补与实时交叉校验不可用");
   }
 
   const tsMs = Date.now() - tTs0;
@@ -176,17 +177,6 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   const end = [anchor ?? bjNow, bjNow].sort().pop();
   const from = new Date(new Date(end + "T00:00:00Z").getTime() - lookback * 86400000).toISOString().slice(0, 10);
   const days = candidateDates(from, end);
-  // 深交所写入：供「完整性闸门自愈」与「2.1 深交所快照」两处共用（以前定义在闸门之后，
-  // 闸门里的调用会抛 ReferenceError 并被空 catch 吞掉，等于自愈路径一直是死的）。
-  const szseWrite = (date, shares, tag) => {
-    if (!date || !shares) return null;
-    const n = Object.keys(shares).length;
-    if (n < 100) return null;
-    putShares(db, date, Object.fromEntries(Object.entries(shares).map(([c, w]) => [c, { wan: w, src: "szse" }])));
-    markDaySource(db, date, "szse");
-    if (!quiet) log(`深交所${tag} ${date}：${n} 只`);
-    return { date, count: n };
-  };
   let sseDays = 0;
   const sseNames = new Map();
   await mapLimit(days, 4, async (d) => {
@@ -226,23 +216,35 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   if (!quiet) log(`上交所补到 ${sseDays} 个交易日`);
 
   const sseMs = Date.now() - tSse0;
+  const tSzse0 = Date.now();
   let szseInfo = null;
-  // ① 先用本地发布的深交所快照（data/szse/<date>.json）——云端 runner 在境外被 szse.cn 拦截，
-  //    由国内机器跑 `npm run szse` 发布，云端只负责消费。这一步不依赖网络，永远可用。
-  {
-    const feeds = loadSzseFeeds(10);
-    let applied = 0;
-    for (const [date, shares] of feeds) {
-      if (date < from || date > end) continue;
-      const n = Object.keys(shares || {}).length;
-      if (n < 100) continue;
-      putShares(db, date, Object.fromEntries(Object.entries(shares).map(([c, w]) => [c, { wan: w, src: "szse" }])));
-      markDaySource(db, date, "szse");
-      applied++;
-      if (date === end) szseInfo = { date, count: n };
-    }
-    if (applied && !quiet) log(`深交所快照（本地发布）：${applied} 个交易日`);
+  const szseAttempts = [];
+  // 先核验本地原始报表，再限时补抓最近五个已知交易日；不根据 1105 报告日猜测数据日。
+  // SZSE=0 只关闭在线访问，已验真的本地数据仍可消费。全部在线请求共享一次预算。
+  try {
+    const feeds = await loadVerifiedSzseFeeds(10, {
+      from, to: end,
+      onDiagnostic: (entry) => szseAttempts.push({ kind: "local-file", ...entry }),
+    });
+    const recovered = await recoverSzseOfficial(db, {
+      feeds, from, to: end, enabled: process.env.SZSE !== "0",
+      budgetMs: Number(process.env.SZSE_RECOVERY_BUDGET_MS || 24000),
+      morningHour: Number(process.env.SZSE_MORNING_HOUR ?? 9),
+      onWrite: ({ kind, date, count }) => {
+        if (!quiet) log(`深交所历史报表（${kind === "local" ? "本地" : "在线"}）${date}：${count} 只`);
+      },
+    });
+    szseInfo = recovered.info;
+    szseAttempts.push(...recovered.attempts);
+  } catch (error) {
+    szseAttempts.push({ kind: "recovery", status: "error", error: sourceDiagnostic(error) });
   }
+  for (const attempt of szseAttempts) {
+    if (attempt.status === "error" || attempt.status === "rejected") {
+      note.push(`深交所 ${attempt.date || "本地文件"}：${JSON.stringify(attempt.error || attempt)}`);
+    }
+  }
+  const szseMs = Date.now() - tSzse0;
   // 2.02) 净值自愈：按日净值查询曾因未翻页被截断，老库里大量日子缺净值。
   //       每次运行挑「行数明显偏少」的最近 N 天补一次（有预算上限，避免拖慢日常）。
   {
@@ -269,7 +271,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
 
   // 2.05) 完整性闸门（P0-1）：进时间轴的每一天，两市覆盖都要在「近 20 个交易日中位数」的合理区间内。
   //       判据不写死 300/800：宽度随历史自动缩放，2021 年只有几百只时不误杀、2026 年 1700 只时不放过残缺日。
-  //       不满足 → 先自动修复（Tushare 全天 → 深交所历史接口），仍不满足 → 不进轴 + 显式告警。
+  //       官方恢复已在前面独立完成；不满足 → 用 Tushare 全天修复，仍不满足 → 不进轴 + 显式告警。
   const gate = { checked: days.length, repaired: [], excluded: [], alerts: [] };
   {
     let ax = axisDiagnostics(db);
@@ -287,16 +289,6 @@ async function run({ quiet = false, lookback = 15 } = {}) {
           markDaySource(db, d, "ts");
           gate.repaired.push({ date: d, via: "ts", rows: m.size });
           if (!quiet) log(`${d} 缺口已用 Tushare 补齐：${m.size} 只`);
-          continue;
-        }
-      } catch {}
-      // 修复尝试 2：深交所历史接口（同一份数据的另一个入口）
-      try {
-        const r = process.env.SZSE === "0" ? null : await fetchSzseHistory(d);
-        const n = r ? Object.keys(r.shares ?? {}).length : 0;
-        if (n >= 100) {
-          szseWrite(r.date, r.shares, "历史补");
-          gate.repaired.push({ date: d, via: "szse", rows: n });
           continue;
         }
       } catch {}
@@ -325,65 +317,6 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     }
   }
 
-  const tSzse0 = Date.now();
-  // 2.1) 深交所：官方接口只给「最新报告日」一档，正好够日常增量（历史由 Tushare 回补）
-  //      实测深交所比上交所更早放出当日数据（21:30 已有，上交所仍需更晚），所以这里单独抓。
-  // 深交所快照：能否成功取决于抽到的 runner IP（实测同一分钟内有的 IP 通、有的第 1 页就 ETIMEDOUT，
-  // 与请求频率无关，慢速/并发/换 UA/换协议栈都无解）。所以策略是「低成本试一次」：
-  // 8 秒预算内成功就拿到官方深市数据，失败只损失 8 秒，深市由 Tushare 全市场覆盖。
-  if (process.env.SZSE !== "0") {
-  // 先试快照；失败或报告日不对，再按日期查历史接口（同一份数据的另一个入口，runner 上偶发网络失败时很关键）
-  try {
-    // 整体超时兜住：getJson 内部有 4 次重试 × 30s，被拦时首个请求就能拖 27 秒；
-    // 这里用 Promise.race 硬性限制在 9 秒，超时就当本次不可用（深市由 Tushare 兜底）。
-    const snap = await fetchSzseSnapshot();
-    const n = Object.keys(snap.shares).length;
-    // 报告日要落在本次窗口内，且不能比已知最新交易日还旧，避免把陈旧快照写回去
-    const knownLatest = tradingDates(db).at(-1) ?? "";
-    // 快照报告日 = 查询日，数据 = 上一交易日；落库必须用数据日，否则会把旧值当新值写进去
-    const dataDate = prevTradingDate(db, snap.reportDate || snap.date);
-    if (dataDate && n > 100 && dataDate >= from && dataDate >= knownLatest && dataDate <= end) {
-      szseWrite(dataDate, snap.shares, "快照");
-      if (snap.names) {
-        try {
-          const r = fillFundNames(db, new Map(Object.entries(snap.names)), "szse");
-          if (!quiet && r.filled) log(`深市名称补缺：${r.filled} 只（名录未收录的新代码）`);
-        } catch {}
-      }
-      // 深交所自带上市日期：补上 Tushare 名录还没覆盖的新基金（用于"上市首日不计净申购"）
-      if (snap.listDates) {
-        const upd = db.prepare("UPDATE fund SET list_date=? WHERE code=? AND (list_date IS NULL OR list_date='')");
-        for (const [c, d] of Object.entries(snap.listDates)) upd.run(d, c);
-      }
-      szseInfo = { date: snap.date, count: n };
-      if (!quiet) log(`深交所快照 ${snap.date}：${n} 只`);
-    } else if (!quiet) {
-      log(`深交所快照跳过（报告日 ${snap.date || "未知"}，${n} 只）`);
-    }
-  } catch (e) {
-    note.push("深交所快照不可达（已由 Tushare 覆盖深市，完整性由闸门校验）：" + String(e.message || e).slice(0, 40));
-  }
-  // 官方覆盖与时间轴完整性分开：即使 Tushare 已出齐也尝试历史接口。
-  const deadline = Date.now() + 12000;
-  const officialCount = db.prepare("SELECT COUNT(*) n FROM share WHERE date=? AND src='szse'");
-  for (const d of [...new Set([end, ...days.slice(-5).reverse()])]) {
-    if (!d || d > end || deadline <= Date.now()) continue;
-    // 仅对已进入交易日轴的日期补抓；不把未发布日当作交易日。
-    if (!tradingDates(db).includes(d)) continue;
-    if (officialCount.get(d).n >= 100) continue;
-    try {
-      const r = await fetchSzseHistory(d, { budgetMs: Math.min(6000, deadline - Date.now()) });
-      if (r && r.date === d && szseWrite(d, r.shares, "历史")) {
-        if (d === end) szseInfo = { date: d, count: Object.keys(r.shares).length };
-      }
-    } catch (e) {
-      note.push("深交所历史 " + d + "：" + JSON.stringify(sourceDiagnostic(e)));
-    }
-  }
-  } // SZSE !== "0"（本地可用 SZSE=0 强制跳过）
-
-
-  const szseMs = Date.now() - tSzse0;
   // 2.2) 哨兵：交易所接口「坏了」和「今天没数据」表现一样——都是 200 + 空结果。
   //      判据：交易所对某日返回 0 行，而 Tushare 同日有大量数据 → 是接口变了，不是市场没开。
   //      命中就用 Tushare 补上，别让站点空一天，同时留下警告。
@@ -476,7 +409,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     sources: {
       ts: { ms: tsMs, date: tsSnapshot.date, rows: tsSnapshot.rows, expected: tsSnapshot.expected, skipped: tsSnapshot.skipped },
       sse: { ms: sseMs, days: sseDays, requested: days.length },
-      szse: { ms: szseMs, info: szseInfo },
+      szse: { ms: szseMs, info: szseInfo, attempts: szseAttempts },
       quotes: { ms: quotesMs },
     },
     gate,
