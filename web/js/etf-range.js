@@ -5,8 +5,7 @@
    · 优先使用后端下发的精确值 etfRanges[preset][code] = {chgPct, flow, scaleEnd}
    · 自定义区间或数据包没有 etfRanges 时，回退「小类级 × ETF 规模权重」估算，
      并在表头保留「近似」标注（绝不冒充满分数据）
-   · 期初/期末 = 当前区间首尾交易日；端点落在低覆盖日（coverage<0.6）时向前
-     取最近达标日，并在 tooltip 注明
+   · 明确缺净值的端点留空。其他低覆盖端点只在所选区间内调整并注明计价日期
    ========================================================================== */
 import { load } from "./api.js";
 import { state } from "./state.js";
@@ -106,17 +105,22 @@ export async function rangeContext(app, subName, rows) {
   const r = /** @type {any} */ (state.rangeInfo || {});
   const i0 = clampIdx(r.fromIdx ?? 0, scale.length);
   const i1 = clampIdx(r.toIdx ?? scale.length - 1, scale.length);
-  const eff0 = coverage ? effectiveIndex(coverage, i0) : i0;
-  const eff1 = coverage ? effectiveIndex(coverage, i1) : i1;
-  const startScale = scale[eff0];
-  const endScale = scale[eff1];
+  const dated = entry.pendingNav || [];
+  const pendingStart = dated.includes(r.from);
+  const pendingEnd = dated.includes(r.to);
+  const pendingWeight = dated.includes(state.calendar[state.calendar.length - 1]);
+  const eff0 = !pendingStart && coverage ? effectiveIndex(coverage, i0, i0, i1) : i0;
+  const eff1 = !pendingEnd && coverage ? effectiveIndex(coverage, i1, i0, i1) : i1;
+  const startScale = pendingStart ? null : scale[eff0];
+  const endScale = pendingEnd ? null : scale[eff1];
   const scalePct =
     startScale != null && endScale != null && Number.isFinite(+startScale) && Number.isFinite(+endScale) && +startScale !== 0
       ? ((endScale - startScale) / Math.abs(startScale)) * 100
       : null;
   // 审计口径：区间净申购 = Σ[i0+1..i1]，排除期初当天（属于上一区间）
-  const flowSum = sumRange(flowArr, Math.min(i0 + 1, i1), i1);
-  const totalScale = (rows || []).reduce((acc, x) => acc + (Number.isFinite(x?.scale) ? x.scale : 0), 0);
+  const flowSum = dated.some(d => d > r.from && d <= r.to) ? null : sumRange(flowArr, i0 + 1, i1);
+  // 小类缺净值时不能把少数已计价成分归一化成 100%。
+  const totalScale = pendingWeight ? null : (rows || []).reduce((acc, x) => acc + (Number.isFinite(x?.scale) ? x.scale : 0), 0);
   const latestIdx = scale.length - 1;
   const shard = await loadEtfRanges(app, entry.cat);
   const exact = exactMap(entry, subName, shard);
@@ -176,7 +180,7 @@ export function endpointNote(ctx) {
   if (!ctx || !ctx.endpointsAdjusted) return "";
   const dates = ctx.dates || [];
   const parts = [];
-  if (ctx.eff0 !== ctx.i0) parts.push(`期初回退至 ${dates[ctx.eff0] || "—"}`);
+  if (ctx.eff0 !== ctx.i0) parts.push(`期初调整至 ${dates[ctx.eff0] || "—"}`);
   if (ctx.eff1 !== ctx.i1) parts.push(`期末回退至 ${dates[ctx.eff1] || "—"}`);
-  return parts.join("；");
+  return parts.join("，");
 }

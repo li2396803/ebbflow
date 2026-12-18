@@ -560,3 +560,99 @@ test("迟报净值不能制造小类暴跌或只计部分成分的大类总额�
     assertEq(fixed.tables.cats[0].now, 110);
   } finally { cleanup(); }
 });
+
+test("跨年度 ETF 区间净申购不能跳过缺净值的份额变动，未上市和纯折算不受影响", () => {
+  const { db, cleanup } = tmpDb("range-missing-nav");
+  try {
+    const dates = ["2021-12-17", "2023-12-15", "2026-12-11", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"];
+    const codes = ["510001", "510002", "510003", "510004"];
+    const [changed, newlyListed, split, unchanged] = codes;
+    // 补足市场其他 ETF，避免模拟的缺口使整个交易日被市场门槛过滤。
+    const others = Array.from({ length: 20 }, (_, i) => String(515000 + i));
+    seedFunds(db, others);
+    const universe = mkUniverse({ 测试: { codes } });
+    seedFunds(db, codes);
+    seedListDates(db, { [newlyListed]: dates[4] });
+    seedEvents(db, [{ code: split, date: dates[4], kind: "split", ratio: 2 }]);
+    for (let i = 0; i < dates.length; i++) {
+      const amounts = [i < 4 ? 10000 : i === 4 ? 11000 : 12000, i < 5 ? 10000 : 11000,
+        i < 4 ? 10000 : i === 4 ? 20000 : 21000, i < 5 ? 10000 : 11000];
+      const keys = codes.filter(c => c !== newlyListed || i >= 4);
+      seedShareRows(db, dates[i], keys.map(c => [c, amounts[codes.indexOf(c)], "sse"]));
+      if (i !== 4) seedNavRows(db, dates[i], keys.map(c => [c, 1]));
+      seedShareRows(db, dates[i], others.map(c => [c, 10000, "sse"]));
+      seedNavRows(db, dates[i], others.map(c => [c, 1]));
+      markDaySource(db, dates[i], "sse");
+    }
+    const ctx = createMetricContext(db, dates);
+    const per = buildEtfRanges({ ctx, universe });
+    for (const period of ["1m", "3y", "5y"]) {
+      assertEq(per[period][changed].flow, null);
+      assertEq(per[period][changed].scaleEnd, 1.2);
+      for (const code of [newlyListed, split, unchanged]) assertClose(per[period][code].flow, 0.1);
+    }
+    assertClose(etfRangeMetrics(ctx, changed, { i0: 4, i1: 6 }).flow, 0.1);
+    recomputeAll(db, { dates, universe });
+    const entry = buildAllPayloads(db, { universe }).subs["测试"];
+    assertEq(entry.etfs.find(x => x.code === changed).flow, null);
+    seedNavRows(db, dates[4], [[changed, 2]]);
+    assertClose(etfRangeMetrics(createMetricContext(db, dates), changed, { i0: 0, i1: 6 }).flow, 0.3);
+  } finally { cleanup(); }
+});
+
+test("净值缺口保留原日期和明细，区间排名、自定义估算与权重不挪用上一日", async () => {
+  const { computeStats, state, rankOf } = await import("../../web/js/state.js");
+  const { rangeContext, decorateRows } = await import("../../web/js/etf-range.js");
+  const old = { rangeInfo: state.rangeInfo, calendar: state.calendar, custom: state.custom };
+  const dates = ["2026-12-04", "2026-12-16", "2026-12-17"];
+  const rows = [{ code: "513050", scale: null }, { code: "517050", scale: 2 }];
+  const subs = { 互联网: { cat: "A", coverage: [0.2, 1, 0.2], flowSeries: [null, 3, null], pendingNav: [dates[0], dates[2]] } };
+  const chart = { dates, series: [{ name: "互联网", scale: [null, 100, null] }] };
+  try {
+    state.calendar = dates;
+    state.custom = { from: dates[0], to: dates[2] };
+    state.rangeInfo = { ...state.custom, fromIdx: 0, toIdx: 2, days: 3 };
+    const stats = computeStats(subs, state.rangeInfo, () => chart);
+    const stat = stats.byName.get("互联网");
+    for (const key of ["first", "last", "delta", "pct", "flow"]) assertEq(stat[key], null, key);
+    assertEq(rankOf(stats, "互联网"), null);
+    const app = { subs, chartData: new Map([["A", chart]]), etfRanges: new Map([["A", {}]]) };
+    const ctx = await rangeContext(app, "互联网", rows);
+    assertEq(ctx.endpointsAdjusted, false);
+    for (const r of decorateRows(rows, ctx)) {
+      for (const k of ["pctRange", "flowRange", "scaleEnd", "weightPct"]) assertEq(r[k], null, k);
+    }
+    const first = computeStats(subs, { fromIdx: 0, toIdx: 1, days: 2 }, () => chart).byName.get("互联网");
+    assertEq(first.first, null);
+    assertEq(first.last, 100);
+    assertEq(first.flow, 3);
+    const single = computeStats(subs, { fromIdx: 2, toIdx: 2, days: 1 }, () => chart);
+    assertEq(single.byName.get("互联网").last, null);
+  } finally { Object.assign(state, old); }
+});
+
+test("市场有历史空档时展示所选终点和缺口天数，避免把 12/04 误解为截止日", async () => {
+  const { state } = await import("../../web/js/state.js");
+  const { renderOverview } = await import("../../web/js/views.js");
+  const saved = { document: globalThis.document, style: globalThis.getComputedStyle, range: state.rangeInfo };
+  const hosts = { ovKpis: {}, ovSub: {}, mktSub: {}, mktNote: {} };
+  const dates = ["2026-12-03", "2026-12-04", "2026-12-16", "2026-12-17"];
+  try {
+    globalThis.document = { getElementById: id => hosts[id] ?? null, documentElement: {} };
+    globalThis.getComputedStyle = () => ({ getPropertyValue: () => "" });
+    state.rangeInfo = { fromIdx: 0, toIdx: 3, from: dates[0], to: dates[3], days: 4 };
+    renderOverview({
+      market: { dates, asOf: dates[3], total: { scale: [100, null, 120, 121] } },
+      meta: { lastTradeDate: dates[3], sourceCoverage: { date: dates[3], shares: { sse: 945, szse: 784 } } },
+      cats: [], subsReady: true, subs: { 海外: { pendingNav: [dates[1]] } }, stats: {},
+    });
+    assert(hosts.ovKpis.innerHTML.includes("区间至 2026-12-17 · 1 天净值待补"));
+    assert(hosts.mktSub.textContent.includes("份额截至 2026-12-17"));
+    assert(hosts.mktSub.textContent.includes("规模截至 2026-12-17"));
+    assert(hosts.mktNote.textContent.includes("区间内 1 天规模暂缺（2026-12-04）"));
+  } finally {
+    state.rangeInfo = saved.range;
+    globalThis.document = saved.document;
+    globalThis.getComputedStyle = saved.style;
+  }
+});

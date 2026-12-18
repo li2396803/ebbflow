@@ -125,6 +125,7 @@ export function renderInlineEtfTable(app, subName, host) {
           <button class="btn btn--sm" type="button" data-icsv="1"><svg aria-hidden="true"><use href="#i-download"/></svg>CSV</button>
         </span>
       </div>
+      ${navNotice(app, entry)}
       <div class="table-scroll">
         <table class="dt dt--inline" id="tblFocusEtf">
           <thead><tr>
@@ -317,6 +318,17 @@ function syncStar() {
   btn.title = on ? "取消自选" : "加入自选";
 }
 
+function navNotice(app, entry) {
+  const { from, to } = state.rangeInfo;
+  const missing = (entry?.pendingNav || []).filter(d => d >= from && d <= to);
+  if (!missing.length) return "";
+  const asOf = app.meta?.sourceCoverage?.date;
+  const disclosure = asOf ? `份额截至 ${asOf}。` : "";
+  const when = missing.length > 3 ? `${missing.length} 天（最近 3 天为 ${missing.slice(-3).join("、")}）` : missing.join("、");
+  const text = `${disclosure}${when} 的净值覆盖不足，受影响的规模、涨跌及净申购留空。`;
+  return `<p class="t-2xs dim" role="note">${esc(text)}</p>`;
+}
+
 function renderDetail(app, name, s, entry) {
   const eyebrow = document.getElementById("drawerEyebrow");
   const title = document.getElementById("drawerTitle");
@@ -333,7 +345,8 @@ function renderDetail(app, name, s, entry) {
 
   const rank = rankOf(app.stats, name, "pct");
   const flow = s?.flow != null && Number.isFinite(+s.flow) ? (app.flowOf ? app.flowOf(name, s) : flowEstimate(s)) : null;
-  const nav = entry?.navCoverage;
+  const asOf = app.meta?.lastTradeDate;
+  const nav = asOf === state.rangeInfo.to ? entry?.navCoverage : null;
   const rows = entry?.etfs || [];
   const totalScale = rows.reduce((acc, r) => acc + (r.scale || 0), 0) || s?.scale || 0;
 
@@ -347,7 +360,7 @@ function renderDetail(app, name, s, entry) {
         }</span>
       </div>
       <dl class="kpi-mini">
-        <div><dt>最新规模</dt><dd class="num">${
+        <div><dt>区间终点规模</dt><dd class="num">${
           s?.last == null ? "—" : `${esc(cnum(s.last, 1))}<span class="unit">亿元</span>`
         }</dd></div>
         <div><dt>区间起点规模</dt><dd class="num">${
@@ -359,8 +372,9 @@ function renderDetail(app, name, s, entry) {
         }">${flow == null ? "—" : esc(fmtSigned(flow, 1))}${flow == null ? "" : `<span class="unit">亿元</span>`}</dd></div>
       </dl>
       <p class="t-2xs dim" style="margin-top:2px">规模变化 ${esc(fmtSigned(s?.delta, 1))} 亿元 ｜ 成分 ETF ${rows.length} 只${
-        nav ? ` ｜ 净值覆盖 ${nav.hit}/${nav.total}` : ""
+        nav ? ` ｜ 已计价 ${nav.hit}/${nav.total} 只` : ""
       }</p>
+      ${navNotice(app, entry)}
     </section>
 
     <section class="drawer-sec">
@@ -400,7 +414,7 @@ function renderDetail(app, name, s, entry) {
           <tbody></tbody>
         </table>
       </div>
-      <p class="t-2xs faint" id="etfRangeNote">区间列跟随上方区间：<b>区间规模变化</b> / <b>区间净申购</b> / <b>期末规模</b>；区间净申购按区间内交易日逐日累加，不含期初当天（期初当天属于上一区间）。端点为低覆盖日时会向前取最近达标日（tooltip 注明实际日期）；「最新价 / 折溢价」为最新交易日快照，折溢价仅在区间终点=最新交易日时展示。</p>
+      <p class="t-2xs faint" id="etfRangeNote">区间列跟随上方区间：<b>区间规模变化</b> / <b>区间净申购</b> / <b>期末规模</b>；区间净申购按区间内交易日逐日累加，不含期初当天（期初当天属于上一区间）。缺净值的端点留空。其他低覆盖端点仅在区间内调整，期末最多回溯 5 个交易日。「最新价 / 折溢价」为最新交易日快照，折溢价仅在区间终点=最新交易日时展示。</p>
     </section>`;
 
   drawerRows = rows;
@@ -467,7 +481,7 @@ function renderMissingDetail(app, name, s) {
       ${
         s
           ? `<dl class="kpi-mini">
-              <div><dt>最新规模</dt><dd class="num">${s.last == null ? "—" : `${esc(cnum(s.last, 1))}<span class="unit">亿元</span>`}</dd></div>
+              <div><dt>区间终点规模</dt><dd class="num">${s.last == null ? "—" : `${esc(cnum(s.last, 1))}<span class="unit">亿元</span>`}</dd></div>
               <div><dt>区间起点规模</dt><dd class="num">${s.first == null ? "—" : `${esc(cnum(s.first, 1))}<span class="unit">亿元</span>`}</dd></div>
               <div><dt>区间变化</dt><dd class="num ${s.pct > 0 ? "up" : s.pct < 0 ? "down" : "flat"}">${esc(fmtPct(s.pct, 2))}</dd></div>
               <div><dt>区间净申购</dt><dd class="num ${
@@ -508,14 +522,14 @@ export function etfRowHTML(r, totalScale, app) {
       ${renderTags(r.tags, app?.meta?.tagDims)}
     </td>
     <td class="num col-price" data-code="${code}">${r.price != null ? esc(cnum(r.price, 3)) : "—"}</td>
-    <td class="num ${pctCls}" title="${
+    <td class="num ${pctCls}" title="${esc(
       r.approx
         ? `估算：小类级区间规模变化 × 该 ETF 当前规模权重${r.endpointNote ? "；" + r.endpointNote : ""}`
         : "区间规模变化（ETF 精确值）"
-    }">${r.pctRange != null ? esc(fmtSigned(r.pctRange, 2)) + "%" : "—"}</td>
-    <td class="num ${flowCls}" title="${
+    )}">${r.pctRange != null ? esc(fmtSigned(r.pctRange, 2)) + "%" : "—"}</td>
+    <td class="num ${flowCls}" title="${esc(
       r.approx ? `估算：小类级区间净申购 × 该 ETF 当前规模权重${r.endpointNote ? "；" + r.endpointNote : ""}` : "区间净申购（ETF 精确值）"
-    }">${r.flowRange != null ? esc(fmtSigned(r.flowRange, 1)) : "—"}</td>
+    )}">${r.flowRange != null ? esc(fmtSigned(r.flowRange, 1)) : "—"}</td>
     <td class="num" title="${r.approx ? "估算：小类期末规模 × 该 ETF 当前规模权重" : "期末规模（ETF 精确值）"}">${
       r.scaleEnd != null ? esc(cnum(r.scaleEnd, 1)) : "—"
     }</td>
@@ -570,7 +584,7 @@ async function renderEtfTable(rows = drawerRows, totalScale = drawerTotalScale) 
   });
   const note = document.getElementById("etfRangeNote");
   if (note) {
-    const ep = ctx?.endpointsAdjusted ? `；${endpointNote(ctx)}` : "";
+    const ep = ctx?.endpointsAdjusted ? `（${esc(endpointNote(ctx))}）` : "";
     note.innerHTML = approx
       ? `区间列按「小类级规模 × 该 ETF 当前规模权重」估算（表头标「近似」）：<b>区间规模变化</b> = 小类期初→期末规模变化率，<b>区间净申购</b> = 小类区间净申购 × 权重（不含期初当天），<b>期末规模</b> = 小类期末规模 × 权重${ep}。`
       : `区间列为后端按 ETF 逐日数据计算的<b>精确值</b>（预设区间）：区间规模变化 / 区间净申购（不含期初当天）/ 期末规模。自定义区间无精确值时自动回退为估算并标「近似」。`;
@@ -782,7 +796,7 @@ function allRows() {
       last,
       delta,
       pct,
-      share: catTotal ? (s.last / catTotal) * 100 : null,
+      share: catTotal && s.last != null ? (s.last / catTotal) * 100 : null,
       scale: s.scale,
     };
   });
@@ -799,7 +813,8 @@ function allRows() {
   const { key, dir } = state.allSort;
   rows.sort((a, b) => {
     if (key === "sub" || key === "cat") return dir * String(a[key]).localeCompare(String(b[key]), "zh-CN");
-    return dir * ((a[key] ?? -Infinity) - (b[key] ?? -Infinity));
+    if (a[key] == null || b[key] == null) return a[key] == null ? (b[key] == null ? 0 : 1) : -1;
+    return dir * (a[key] - b[key]);
   });
   return rows;
 }

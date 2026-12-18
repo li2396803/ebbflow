@@ -47,3 +47,26 @@ test("站点必须逐文件匹配，旧缓存或错误响应不能通过验收",
   await assert.rejects(verify(expected, () => new Response(null, { status: 503 })), /503/);
   await assert.rejects(verify("", request), /摘要/);
 });
+
+test("逐文件验收清单和交易日，旧分片、等长错位、缺图均拒绝，个别净值迟报可保留", async () => {
+  const { createHash } = await import("node:crypto");
+  const { verifySlices } = await import("../scripts/verify-publication.mjs");
+  const dates = ["2026-12-16", day];
+  const bodies = { "subs.json": { __dates: dates }, "market.json": { dates }, "tables.json": {},
+    "index.json": {}, "quality.json": {}, "charts-1_行业.json": { dates, series: [{ scale: [1, null] }] } };
+  const manifest = () => ({ categories: [{ key: "1_行业" }], taxonomy: "legacy", range: { days: 2 }, lastTradeDate: day,
+    files: Object.fromEntries(Object.entries(bodies).map(([k,v]) => [k, createHash("sha256").update(JSON.stringify(v)).digest("hex")])) });
+  const request = async url => {
+    const u = new URL(url);
+    assert.match(u.search, /^\?v=[a-f0-9]{64}$/);
+    return Response.json(bodies[decodeURIComponent(u.pathname.slice(1))]);
+  };
+  const check = m => verifySlices("https://example.org/", m, request);
+  const old = manifest();
+  assert.equal((await check(old)).valid, 0);
+  bodies["charts-1_行业.json"].dates = ["2026-12-04", day];
+  await assert.rejects(check(old), /与清单不符/);
+  await assert.rejects(check(manifest()), /交易日期不一致/);
+  delete old.files["charts-1_行业.json"];
+  await assert.rejects(check(old), /缺失图表/);
+});

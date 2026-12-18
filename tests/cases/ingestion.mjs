@@ -5,6 +5,9 @@ import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { test, assertEq, assertDeepEq } from "../framework.mjs";
 import { openDb, putShares, putNav, putQuotes, markDaySource, axisDiagnostics, navMap } from "../../lib/db.mjs";
+import { rejects } from "node:assert/strict";
+import { putMarket } from "../../lib/db.mjs";
+import { navOnDate } from "../../lib/tushare.mjs";
 import { healRecentNav } from "../../scripts/update.mjs";
 import { backfillTushare } from "../../scripts/backfill.mjs";
 import { backfillNav } from "../../scripts/backfill-nav.mjs";
@@ -238,4 +241,68 @@ test("数据库种子：独立快照含已提交的 WAL 数据，不含未提交
     writer.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("净值回补：覆盖不足的 12/04、11/27 和更早的屏蔽日优先于旧库全市场行数，已补齐不再请求", async () => {
+  const db = openDb(":memory:");
+  const now = Date.parse("2026-12-18T10:00:00Z");
+  const days = ["2026-12-04", "2026-12-14", "2026-12-15", "2026-12-16", "2026-12-17"];
+  const old = ["2022-12-02", "2022-12-05", "2026-11-27"];
+  const calls = [];
+  const fetchNav = async d => {
+    calls.push(d);
+    return d.startsWith("2022") ? new Map() : new Map([["513050", 1.25]]);
+  };
+  try {
+    for (const d of [...days, ...old]) {
+      const pending = old.includes(d) || d === "2026-12-04" || d === "2026-12-17";
+      putShares(db, d, { "510300": 100, "513050": 200, "159919": 50 });
+      markDaySource(db, d, "sse");
+      putNav(db, [["510300", d, 1], ["159919", d, 2], [pending ? "160000" : "513050", d, 1.2]]);
+      putMarket(db, [
+        [d, "SH", 300, 100, 2, pending ? 1 : 2, pending ? 0.4 : 1],
+        [d, "SZ", 50, 100, 1, 1, 1],
+        [d, "ALL", 350, 200, 3, pending ? 2 : 3, pending ? 0.7 : 1],
+      ]);
+    }
+    const opts = { days, now, maxDays: 3, fetchedDate: "2026-12-17", fetchNav };
+    await healRecentNav(db, opts);
+    assertDeepEq(calls, ["2026-12-04", "2026-11-27", "2022-12-05"]);
+    assertEq(navMap(db, "2026-12-04").get("513050"), 1.25);
+    await healRecentNav(db, opts);
+    assertDeepEq(calls.slice(3), ["2022-12-02"]);
+    await healRecentNav(db, { ...opts, now: now + 7 * 3600000 });
+    assertEq(calls.length, 4);
+    await healRecentNav(db, { ...opts, now: now + 31 * 86400000 });
+    assertDeepEq(calls.slice(4), ["2022-12-05", "2022-12-02"]);
+  } finally { db.close(); }
+});
+
+test("净值日期校验：按返回字段取值，拒绝跨日净值和缺列，场外基金不能补同名场内代码", async () => {
+  const fields = ["nav_date", "ts_code", "unit_nav"];
+  const fetch = async (api, params) => {
+    assertEq(api, "fund_nav");
+    assertEq(params.nav_date, "20261217");
+    return { fields, items: [["20261217", "513050.SH", 1.25], ["20261217", "513050.OF", 3],
+      ["20261217", "159919.SZ", "1.4321"], ["20261217", "159918.SZ", null]] };
+  };
+  assertDeepEq([...(await navOnDate("2026-12-17", fetch))], [["513050", 1.25], ["159919", 1.4321]]);
+  const items = [["20261216", "513050.SH", 1.25]];
+  await rejects(navOnDate("2026-12-17", async () => ({ fields, items })), /净值日与请求日不符/);
+  await rejects(navOnDate("2026-12-17", async () => ({ fields: fields.slice(1), items })), /净值列不完整/);
+  await rejects(navOnDate("2026-02-29", fetch), /请求日期无效/);
+});
+
+test("交易日闸门只计算同代码同日正净值，其他基金的披露不能提前放行", () => {
+  const db = openDb(":memory:"), d = "2026-12-18";
+  try {
+    putShares(db, d, { "510300": 1, "510500": 1, "159919": 1, "159915": 1 });
+    markDaySource(db, d, "sse");
+    putNav(db, [["160000", d, 1], ["160001", d, 1], ["510300", d, 0], ["510500", "2026-12-17", 1]]);
+    assertEq(axisDiagnostics(db).excluded[0].nav, 0);
+    putNav(db, [["510300", d, 1]]);
+    assertEq(axisDiagnostics(db).excluded[0].nav, 1);
+    putNav(db, [["159919", d, 1]]);
+    assertDeepEq(axisDiagnostics(db).dates, [d]);
+  } finally { db.close(); }
 });

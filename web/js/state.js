@@ -8,7 +8,7 @@
    ========================================================================== */
 
 import { addMonths, clamp, isDesktop } from "./util.js";
-import { coverageOf, effectiveIndex } from "./coverage.js";
+import { coverageOf, effectiveIndex, isLow } from "./coverage.js";
 
 /* ------------------------------- 常量 ------------------------------- */
 export const METRICS = [
@@ -592,7 +592,9 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
         break;
       }
     }
-    if (first == null || last == null) continue;
+    const pendingStart = !!entry.pendingNav?.includes(dates[r.fromIdx]);
+    const pendingEnd = !!entry.pendingNav?.includes(dates[r.toIdx]);
+    if ((first == null || last == null) && !pendingStart && !pendingEnd) continue;
 
     const series = [];
     for (let i = r.fromIdx; i <= r.toIdx; i++) {
@@ -600,20 +602,22 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
       series.push(v == null || !Number.isFinite(+v) ? null : +v);
     }
 
-    // v4：端点落在低覆盖日时向前取最近达标日（只影响端点，不改数）
+    // 明确迟报的端点必须留空。相邻日的规模不能用于该日涨跌或排名。
     const coverage = coverageOf(entry);
     let firstIdxEff = firstIdx;
     let lastIdxEff = lastIdx;
     if (coverage) {
-      firstIdxEff = effectiveIndex(coverage, r.fromIdx);
-      lastIdxEff = effectiveIndex(coverage, r.toIdx);
+      firstIdxEff = effectiveIndex(coverage, r.fromIdx, r.fromIdx, r.toIdx);
+      lastIdxEff = effectiveIndex(coverage, r.toIdx, r.fromIdx, r.toIdx);
       const fv = at(firstIdxEff);
       const lv = at(lastIdxEff);
       if (fv != null && Number.isFinite(+fv)) first = +fv;
       if (lv != null && Number.isFinite(+lv)) last = +lv;
     }
-    const delta = last - first;
-    const pct = first !== 0 ? (delta / Math.abs(first)) * 100 : null;
+    if (pendingStart) { first = null; firstIdxEff = r.fromIdx; }
+    if (pendingEnd) { last = null; lastIdxEff = r.toIdx; }
+    const delta = first == null || last == null ? null : last - first;
+    const pct = delta != null && first ? (delta / Math.abs(first)) * 100 : null;
     const lowStart = coverage ? firstIdxEff !== r.fromIdx : false;
     const lowEnd = coverage ? lastIdxEff !== r.toIdx : false;
     const rec = {
@@ -633,7 +637,9 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
       coverage,
       lowStart,
       lowEnd,
-      lowCoverage: lowStart || lowEnd,
+      pendingStart,
+      pendingEnd,
+      lowCoverage: lowStart || lowEnd || isLow(coverage, r.fromIdx) || isLow(coverage, r.toIdx),
       etfCount: entry.etfs?.length || 0,
       navCoverage: entry.navCoverage || null,
     };

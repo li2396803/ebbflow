@@ -60,6 +60,7 @@ import * as detail from "./detail.js";
 import { initDetail, openDetail, initAllSubs, openAllSubs, initQuality } from "./detail.js";
 import { toast } from "./ui.js";
 import { COMPARE_COLORS } from "./util.js";
+import { endpointValue, sumAlignedSeries } from "./timeline.js";
 import { coverageOf, effectiveIndex, lowSpans, LOW_COVERAGE } from "./coverage.js";
 
 // 是否显式要求在本机启用 Service Worker（写 URL 前捕获，避免被 writeURL 清掉查询参数）
@@ -358,7 +359,7 @@ function setDataBadge(mode, text) {
   const txt = document.getElementById("dataBadgeTxt");
   if (!badge || !txt) return;
   badgeMode = mode;
-  const offline = mode !== "offline" && navigator.onLine === false;
+  const offline = mode !== "offline" && (navigator.onLine === false || api.net.offlineCopy);
   const showMode = offline ? "offline" : mode;
   const showText = offline ? "离线（缓存）" : text;
   badge.dataset.mode = showMode;
@@ -802,15 +803,13 @@ async function ensureMainChart() {
 }
 
 /** 图例右侧的数值：净申购显示区间累计（当日值没有比较意义），其余显示窗口末端值 */
-function legendValue(series, payload) {
-  if (state.metric !== "flow" || !payload?.series) return lastNonNull(series.values, 0, series.values.length - 1);
-  const { fromIdx, toIdx } = state.rangeInfo;
-  const raw = payload.series.find((x) => x.name === series.name)?.flow;
-  if (!raw || fromIdx < 0) return null;
-  let sum = 0;
-  for (let i = Math.min(fromIdx + 1, toIdx); i <= toIdx; i++) {
-    const v = raw[i];
-    if (v != null && Number.isFinite(+v)) sum += +v;
+function legendValue(series, a, b) {
+  if (state.metric !== "flow") return endpointValue(series.values, b);
+  let sum = null;
+  for (let i = a + 1; i <= b; i++) {
+    if (series.pending?.has(state.calendar[i])) return null;
+    const v = series.values?.[i];
+    if (Number.isFinite(v)) sum = (sum ?? 0) + v;
   }
   return sum;
 }
@@ -846,8 +845,8 @@ function seriesCoverage(name, chartSeries) {
 }
 
 /** 端点回退后的基准索引（变化率用） */
-function pctBase(coverage, a) {
-  return state.norm === "all" ? null : effectiveIndex(coverage, a);
+function pctBase(coverage, a, b) {
+  return state.norm === "all" ? null : effectiveIndex(coverage, a, a, b);
 }
 
 function firstNonNull(arr, a, b) {
@@ -892,11 +891,12 @@ function buildChartPayload(payload, catKey) {
       series = compare.map((c, i) => {
         const arr = c.series.flow || [];
         let acc = 0;
+        const gap = app.subs?.[c.name]?.pendingNav?.find(date => date > dates[a] && date <= dates[b]);
         const vals = arr.map((v, i) => {
           if (i < a) return null;
           if (i > b) return null;
           if (i === a) return 0; // 期初当天不计入区间净申购
-          if (v == null) return null;
+          if (v == null || (gap && dates[i] >= gap)) return null;
           acc += v;
           return +acc.toFixed(2);
         });
@@ -929,32 +929,24 @@ function buildChartPayload(payload, catKey) {
     }
     series = list.map((s) => {
       const cov = seriesCoverage(s.name, s);
-      const values = metricValues(s, metric, a, b, pctBase(cov, a));
+      const values = metricValues(s, metric, a, b, pctBase(cov, a, b));
       return {
         name: s.name,
         color: s.color,
         values,
         coverage: cov,
         lowSpans: lowSpans(cov, a, b),
+        pending: new Set(app.subs?.[s.name]?.pendingNav ?? []),
       };
     });
     // 「其他」= 其余小类按指标聚合
     if (others.length) {
-      const n = Math.max(0, b - a + 1);
-      const agg = new Array(n).fill(null);
-      for (const s of others) {
-        const arr = metricValues(s, metric === "pct" ? "scale" : metric, a, b, null);
-        for (let i = 0; i < n; i++) {
-          const v = arr[a + i];
-          if (v == null) continue;
-          agg[i] = (agg[i] || 0) + v;
-        }
-      }
+      const { values: agg, pending } = sumAlignedSeries(dates, others, metric === "pct" ? "scale" : metric, app.subs);
       const values =
         metric === "pct"
           ? normalizeSeries(agg, a, b, state.norm === "all" ? null : a, { index100: false })
           : agg;
-      series.push({ name: `其他 ${others.length} 个`, color: "#8a8f98", values, kind: "line", dash: true });
+      series.push({ name: `其他 ${others.length} 个`, color: "#8a8f98", values, pending, kind: "line", dash: true });
     }
 
     if (metric === "pct") {
@@ -992,7 +984,7 @@ function buildChartPayload(payload, catKey) {
   // 端点标签（窗口末端）
   const endLabels = series
     .map((s) => {
-      const v = lastNonNull(s.values, 0, s.values.length - 1);
+      const v = endpointValue(s.values, b);
       return v == null ? null : { name: s.name, value: v, color: s.color };
     })
     .filter(Boolean)
@@ -1047,7 +1039,7 @@ function buildFocusPayload(payload, catKey, name) {
   const UNIT = { scale: "亿元", flow: "亿元/日", pct: "%" };
   const LABEL = { scale: "规模", flow: "净申购", pct: "变化率" };
   const cov = seriesCoverage(name, sub);
-  const base = pctBase(cov, a);
+  const base = pctBase(cov, a, b);
   const colorOf = (m) => (m === "flow" ? (dark ? "#ff6b5e" : "#C8322D") : toneColor(FOCUS_COLORS[m], dark));
   const valuesOf = (m) => (m === "pct" ? normalizeSeries(sub.scale || [], a, b, base, { index100: false }) : sub[m] || []);
 
@@ -1117,7 +1109,7 @@ function buildFocusPayload(payload, catKey, name) {
     s.paneAxis = paneAxisOf.get(s.metricId) ?? 0;
   }
 
-  const lastVal = (values) => lastNonNull(values, 0, values.length - 1);
+  const lastVal = (values) => endpointValue(values, b);
   const legend = series.map((x) => ({
     id: x.metricId,
     label: LABEL[x.metricId],
@@ -1166,7 +1158,7 @@ function buildFocusPayload(payload, catKey, name) {
     zero: sel.includes("flow"),
     coverage: cov,
     lowSpans: lowSpans(cov, a, b),
-    coverageNote: cov ? "灰色区间为数据覆盖不足（<60%），虚线不参与端点取值" : "",
+    coverageNote: cov ? "灰色区间为数据覆盖不足（<60%），低覆盖值仅供参考" : "",
     log: false,
     footNote: `${sel.map((m) => LABEL[m]).join(" · ")}${
       sel.includes("flow") ? " · 净申购按区间内交易日累加，不含期初当天（期初当天属于上一区间）" : ""
@@ -1174,8 +1166,9 @@ function buildFocusPayload(payload, catKey, name) {
       sel.includes("flow") && sel.includes("pct") ? " · 规模变化率 ≈ 净申购/期初规模 + 净值涨跌" : ""
     }${(() => {
       if (!cov) return "";
-      const e0 = effectiveIndex(cov, a);
-      const e1 = effectiveIndex(cov, b);
+      const pending = app.subs?.[name]?.pendingNav;
+      const e0 = pending?.includes(dates[a]) ? a : effectiveIndex(cov, a, a, b);
+      const e1 = pending?.includes(dates[b]) ? b : effectiveIndex(cov, b, a, b);
       if (e0 === a && e1 === b) return "";
       const bits = [];
       if (e0 !== a) bits.push(`期初按 ${dates[e0]} 计`);
@@ -1378,13 +1371,11 @@ async function renderCatChart(catKey, opts = {}) {
       if (p.compare) {
         views.renderLegend(
           state.compare.map((n, i) => {
-            const cat = app.subs?.[n]?.cat;
-            const ser = getChart(cat)?.series?.find((x) => x.name === n);
-            const vals = ser?.[state.metric === "pct" ? "scale" : state.metric] || [];
+            const vals = p.series.find((x) => x.name === n)?.values;
             return {
               name: n,
               color: toneColor(COMPARE_COLORS[i % COMPARE_COLORS.length], isDark()),
-              endValue: lastNonNull(vals, 0, vals.length - 1),
+              endValue: endpointValue(vals, p.zoom[1]),
               hidden: state.compareHidden.includes(n),
             };
           }),
@@ -1397,7 +1388,7 @@ async function renderCatChart(catKey, opts = {}) {
           p.series.map((s) => ({
             name: s.name,
             color: s.color,
-            endValue: legendValue(s, payload),
+            endValue: legendValue(s, p.zoom[0], p.zoom[1]),
           })),
           state.focused,
           onFocusSeries
@@ -1408,7 +1399,7 @@ async function renderCatChart(catKey, opts = {}) {
     const metricObj = METRICS.find((m) => m.id === state.metric);
     const hintEl = document.querySelector(".legend-hint");
     if (hintEl) {
-      const covHint = (p.lowSpans && p.lowSpans.length) ? "灰色区间为数据覆盖不足（<60%），虚线仅示意 · " : "";
+      const covHint = p.series.some(s => s.lowSpans?.length) ? "区间内有覆盖不足 60% 的日期，相关数值仅供参考 · " : "";
       hintEl.textContent = p.focusMode
         ? covHint +
           (p.layout === "axes"
@@ -2526,9 +2517,32 @@ function wireEvents() {
   });
 }
 
+// 同一页面长期挂起或多个标签页并存时，恢复可见和在线时核对最新清单。
+// 保留 URL 中的分类、筛选和显式选择的历史区间，不在用户编辑时强行刷新。
+let checkingPublication = false;
+let checkedAt = Date.now();
+function reloadPublication() {
+  const url = new URL(location.href);
+  url.searchParams.set("fresh", String(Date.now()));
+  location.replace(url.href);
+}
+async function checkPublication(force = false) {
+  if (!app.ready || document.hidden || checkingPublication || navigator.onLine === false ||
+      (!force && Date.now() - checkedAt < 60000) ||
+      document.activeElement?.matches("input, textarea, [contenteditable=true]")) return;
+  checkedAt = Date.now();
+  checkingPublication = true;
+  try {
+    if (await api.hasNewPublication() && !document.hidden &&
+        !document.activeElement?.matches("input, textarea, [contenteditable=true]")) reloadPublication();
+  } catch { /* 断网时保留当前已加载的数据 */ }
+  finally { checkingPublication = false; }
+}
+
 async function doRefresh() {
   if (!api.net.hasService) {
-    toast("静态托管模式下无法刷新，请使用本地服务", "error", 3200);
+    if (navigator.onLine === false) toast("当前离线，请联网后刷新", "info", 2600);
+    else reloadPublication();
     return;
   }
   const btn = document.getElementById("btnRefresh");
@@ -2684,6 +2698,7 @@ async function boot() {
   window.addEventListener("online", () => {
     syncOfflineBadge();
     toast("网络已恢复", "ok", 1800);
+    checkPublication(true);
   });
   if (navigator.onLine === false) syncOfflineBadge();
 
@@ -2724,15 +2739,18 @@ async function boot() {
   try {
     await loadTaxonomyData();
 
+    document.addEventListener("visibilitychange", () => checkPublication());
+    window.addEventListener("pageshow", e => { if (e.persisted) checkPublication(true); });
+    setInterval(() => checkPublication(), 5 * 60 * 1000);
     api.probeService().then((has) => {
       const btn = document.getElementById("btnRefresh");
       if (!btn) return;
       btn.hidden = false;
-      btn.setAttribute("aria-disabled", String(!has));
-      btn.classList.toggle("is-disabled", !has);
+      btn.setAttribute("aria-disabled", "false");
+      btn.classList.remove("is-disabled");
       btn.title = has
         ? "重新抓取最新数据（本地服务）"
-        : "静态托管模式无法刷新：需要本地服务 127.0.0.1:5188（npm run dev）；数据文件由构建产出";
+        : "重新加载最新发布的数据";
     });
 
     // sub= 在「大类视图」里表示聚焦（图表单系列 + 叠加），不自动弹抽屉
@@ -2883,7 +2901,7 @@ function registerServiceWorker() {
   // 本地默认不注册（避免开发期缓存干扰），?sw=1 显式启用
   if (local && !forced) return;
   navigator.serviceWorker
-    .register("sw.js", { scope: "./" })
+    .register("sw.js", { scope: "./", updateViaCache: "none" })
     .then((reg) => {
       /** @type {any} */ (window).__ebbflowSW = reg;
       if (reg.waiting) offerSWRefresh(reg);

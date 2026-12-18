@@ -10,6 +10,7 @@
    · 端点标签用 HTML 覆盖层绘制（比 ECharts endLabel 更好控制不重叠）。
    ========================================================================== */
 
+import { dateTicks } from "./timeline.js";
 import { axisNum, cnum, esc, fmtPct, isDesktop, prefersReducedMotion, toneColor, throttleRAF } from "./util.js";
 
 // 构建后 URL 会被 writeURL 重写：debug 标记在模块加载时捕获一次
@@ -596,7 +597,7 @@ function axesFocusOption(p) {
   const [za, zb] = p.zoom || [0, (p.dates?.length || 1) - 1];
   const grid = {
     left: p.gridLeft ?? 14,
-    right: p.gridRight ?? 120,
+    right: Math.max(32, p.gridRight ?? 120),
     top: 28,
     bottom: mobile ? 30 : 58,
     containLabel: true,
@@ -608,7 +609,7 @@ function axesFocusOption(p) {
     boundaryGap: true,
     axisLine: { lineStyle: { color: t.line } },
     axisTick: { show: true, length: 4, lineStyle: { color: t.line } },
-    axisLabel: { color: t.ink4, fontSize: AXIS_FONT, hideOverlap: true, margin: 8 },
+    axisLabel: { color: t.ink4, fontSize: AXIS_FONT, ...dateTicks(p.dates, za, zb), margin: 8 },
     splitLine: { show: false },
     axisPointer: { label: { show: false } },
   };
@@ -653,7 +654,7 @@ function axesFocusOption(p) {
       name: s.name,
       xAxisIndex: 0,
       yAxisIndex: s.axis,
-      data: s.lowSpans && s.lowSpans.length ? nullLowSegments(s.values, s.lowSpans) : s.values,
+      data: s.kind !== "bar" && s.lowSpans?.length ? nullLowSegments(s.values, s.lowSpans) : s.values,
       animation: false,
       unit: s.unit,
       z: s.kind === "bar" ? 2 : 3,
@@ -688,7 +689,7 @@ function axesFocusOption(p) {
       ...base,
       type: "line",
       showSymbol: false,
-      sampling: "lttb",
+      sampling: base.data.includes(null) ? "none" : "lttb",
       smooth: 0.12,
       connectNulls: false,
       lineStyle: { width: 1.8, color: s.color },
@@ -782,7 +783,7 @@ function panesFocusOption(p) {
   let top = topPad;
   const grids = p.panes.map((pane, i) => {
     const h = usable * (pane.fraction ?? 1 / n);
-    const g = { left: 14, right: p.paneGridRight, top: Math.round(top), height: Math.round(h), containLabel: true };
+    const g = { left: 14, right: Math.max(32, p.paneGridRight ?? 32), top: Math.round(top), height: Math.round(h), containLabel: true };
     top += h + gap;
     return g;
   });
@@ -794,7 +795,7 @@ function panesFocusOption(p) {
     boundaryGap: true,
     axisLine: { lineStyle: { color: t.line } },
     axisTick: { show: i === n - 1, length: 4, lineStyle: { color: t.line } },
-    axisLabel: { show: i === n - 1, color: t.ink4, fontSize: AXIS_FONT, hideOverlap: true, margin: 8 },
+    axisLabel: { show: i === n - 1, color: t.ink4, fontSize: AXIS_FONT, ...dateTicks(p.dates, za, zb), margin: 8 },
     splitLine: { show: false },
     axisPointer: { label: { show: false } },
   }));
@@ -841,7 +842,7 @@ function panesFocusOption(p) {
       name: s.name,
       xAxisIndex: s.pane,
       yAxisIndex: s.paneAxis,
-      data: s.lowSpans && s.lowSpans.length ? nullLowSegments(s.values, s.lowSpans) : s.values,
+      data: s.kind !== "bar" && s.lowSpans?.length ? nullLowSegments(s.values, s.lowSpans) : s.values,
       animation: false,
       unit: s.unit,
       z: s.kind === "bar" ? 2 : 3,
@@ -876,7 +877,7 @@ function panesFocusOption(p) {
       ...base,
       type: "line",
       showSymbol: false,
-      sampling: "lttb",
+      sampling: base.data.includes(null) ? "none" : "lttb",
       smooth: 0.12,
       connectNulls: false,
       lineStyle: { width: 1.8, color: s.color },
@@ -1007,7 +1008,7 @@ function coverageOverlays(p, t, opts = {}) {
         z: 5,
         animation: false,
         connectNulls: false,
-        sampling: "lttb",
+        sampling: data.includes(null) ? "none" : "lttb",
       });
     }
     spans.push(...list);
@@ -1041,7 +1042,7 @@ function baseOption(p) {
     const unit = s.unit || p.unit || "";
     const dim = p.focused && p.focused !== s.name && p.series.length > 1 && !p.mixed ? true : false;
     const opacity = dim ? 0.13 : 1;
-    const data = s.lowSpans && s.lowSpans.length ? nullLowSegments(s.values, s.lowSpans) : s.values;
+    const data = s.kind !== "bar" && s.lowSpans?.length ? nullLowSegments(s.values, s.lowSpans) : s.values;
     if (s.kind === "bar") {
       return {
         name: s.name,
@@ -1074,7 +1075,7 @@ function baseOption(p) {
       symbolSize: 5,
       connectNulls: false,
       smooth: 0.12,
-      sampling: "lttb",
+      sampling: data.includes(null) ? "none" : "lttb",
       triggerLineEvent: true,
       lineStyle: {
         width: (p.focused === s.name ? 2.4 : 1.7) * (p.mixed ? 1.05 : 1),
@@ -1174,7 +1175,7 @@ function baseOption(p) {
     grid: {
       left: 4,
       // 右侧 = 端点标签 gutter + 每个右侧坐标轴预留宽度（多轴时逐层外扩）
-      right: p.gridRight ?? 108,
+      right: Math.max(32, p.gridRight ?? 108),
       top: 14,
       bottom: showSlider ? 44 : 22,
       containLabel: true,
@@ -1205,8 +1206,7 @@ function baseOption(p) {
         color: t.ink4,
         fontSize: AXIS_FONT,
         margin: 10,
-        hideOverlap: true,
-        formatter: (val, idx) => xLabel(val, idx, dates),
+        ...dateTicks(dates, a, endIdx),
       },
       splitLine: { show: false },
       axisPointer: { label: { show: false } },
@@ -1228,21 +1228,16 @@ function baseOption(p) {
   };
 }
 
-function xLabel(val, idx, dates) {
-  const s = String(val || "");
-  if (!s) return "";
-  const [y, m, d] = s.split("-");
-  // 首尾与 1 月显示年份，其余显示月/日，避免拥挤
-  if (idx === 0 || idx === dates.length - 1 || (m === "01" && d <= "05")) return `${y.slice(2)}-${m}`;
-  return `${Number(m)}/${Number(d)}`;
-}
-
 function tooltipHTML(params, p) {
   const arr = Array.isArray(params) ? params : [params];
   if (!arr.length) return "";
   const date = arr[0].axisValue || "";
+  // 虚线在两侧与实线重叠，只计一次。数据缺失时不能用其余小类的和冒充完整合计。
+  const seen = new Set();
   const rows = arr
     .filter((x) => x.value != null && Number.isFinite(+x.value))
+    .map(x => ({ ...x, seriesName: x.seriesName.replace(/__cov$/, "") }))
+    .filter(x => !seen.has(x.seriesName) && seen.add(x.seriesName))
     .map((x) => ({
       name: x.seriesName,
       value: +x.value,
@@ -1291,7 +1286,7 @@ function tooltipHTML(params, p) {
     .join("");
 
   const rest = rows.length - shown.length;
-  const sumTxt = sameUnit
+  const sumTxt = sameUnit && rows.length === p.series.length
     ? unit === "%"
       ? ""
       : `合计 ${cnum(sum, 1)}${rows.some((r) => r.type === "bar") ? "" : ""}`
@@ -1442,7 +1437,7 @@ export function renderMarket(p) {
   market.ec.setOption(
     {
       animation: false,
-      grid: { left: 2, right: 8, top: 10, bottom: 4, containLabel: true },
+      grid: { left: 2, right: 32, top: 10, bottom: 4, containLabel: true },
       textStyle: { fontFamily: getComputedStyle(document.body).fontFamily },
       tooltip: {
         trigger: "axis",
@@ -1472,7 +1467,7 @@ export function renderMarket(p) {
         boundaryGap: false,
         axisLine: { lineStyle: { color: t.line } },
         axisTick: { show: false },
-        axisLabel: { color: t.ink4, fontSize: AXIS_FONT, hideOverlap: true, formatter: (v, i) => xLabel(v, i, dates) },
+        axisLabel: { color: t.ink4, fontSize: AXIS_FONT, ...dateTicks(dates) },
         splitLine: { show: false },
       },
       yAxis: {
@@ -1561,9 +1556,9 @@ export function createMiniChart(el, opts = {}) {
             data: values,
             showSymbol: false,
             smooth: 0.12,
-            sampling: "lttb",
-      triggerLineEvent: true,
-            connectNulls: true,
+            sampling: values.includes(null) ? "none" : "lttb",
+            triggerLineEvent: true,
+            connectNulls: false,
             lineStyle: { width: 1.8, color },
             itemStyle: { color },
             areaStyle: {
