@@ -161,8 +161,69 @@ jobs:
               exit 1
             }
           fi
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "$tag 已发布"
-            exit 0
-          fi
-          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ebbflow $tag" --notes-file "$notes"
+          release_state() {
+            local response err="$RUNNER_TEMP/release-query.err"
+            if response=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>"$err"); then
+              if jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .prerelease == false and .published_at != null' <<< "$response" >/dev/null; then
+                return 0
+              fi
+              echo "::error::Release 状态冲突"
+              return 3
+            fi
+            if grep -Eq 'HTTP 404([[:space:]]|$)' "$err"; then return 1; fi
+            cat "$err" >&2
+            return 2
+          }
+          remote_tag_state() {
+            local refs actual rc
+            if refs=$(git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote --exit-code origin "refs/tags/$tag" "refs/tags/$tag^{}"); then
+              actual=$(awk -v ref="refs/tags/$tag^{}" '$2 == ref {print $1}' <<< "$refs")
+              if [ -z "$actual" ]; then
+                actual=$(awk -v ref="refs/tags/$tag" '$2 == ref {print $1}' <<< "$refs")
+              fi
+              if [ "$actual" = "$GITHUB_SHA" ]; then return 0; fi
+              echo "::error::$tag 远端标签冲突，禁止覆盖"
+              return 3
+            else
+              rc=$?
+              if [ "$rc" -eq 2 ]; then return 1; fi
+              return 2
+            fi
+          }
+          tag_rc=0
+          remote_tag_state || tag_rc=$?
+          case "$tag_rc" in 0|1) ;; *) exit 1 ;; esac
+          release_rc=0
+          release_state || release_rc=$?
+          case "$release_rc" in
+            0)
+              remote_tag_state || exit 1
+              echo "$tag 已正确发布"
+              exit 0
+              ;;
+            1) ;;
+            *) exit 1 ;;
+          esac
+          tag_rc=0
+          remote_tag_state || tag_rc=$?
+          case "$tag_rc" in 0|1) ;; *) exit 1 ;; esac
+          create_rc=0
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Ebbflow $tag" --notes-file "$notes" || create_rc=$?
+          for delay in 0 2 4 8 16; do
+            sleep "$delay"
+            tag_rc=0
+            remote_tag_state || tag_rc=$?
+            if [ "$tag_rc" -eq 3 ]; then exit 1; fi
+            release_rc=0
+            release_state || release_rc=$?
+            if [ "$release_rc" -eq 3 ]; then exit 1; fi
+            if [ "$tag_rc" -eq 0 ] && [ "$release_rc" -eq 0 ]; then
+              if [ "$create_rc" -ne 0 ]; then
+                echo "::warning::创建响应异常，但远端发布已确认成功"
+              fi
+              echo "$tag 发布成功"
+              exit 0
+            fi
+          done
+          echo "::error::$tag 发布结果无法确认，create exit code=$create_rc"
+          exit 1
