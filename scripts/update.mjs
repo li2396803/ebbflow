@@ -12,6 +12,7 @@ import { assessDay, BAND } from "../lib/invariants.mjs";
 import { rebuild, refreshFunds, exportSeriesJson, ingestExchangeRange, ingestTushareRange, ingestTushareNav, ingestQuotes, detectShareEvents, etfCodes } from "../lib/pipeline.mjs";
 import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
+import { readMarketDays } from "../lib/market.mjs";
 import { buildSite } from "../lib/build/site.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
@@ -116,19 +117,25 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
   if (!Number.isSafeInteger(maxDays) || maxDays <= 0) return result;
   const today = new Date(now + 8 * 3600000).toISOString().slice(0, 10);
   const cutoff = new Date(now - 400 * 86400000).toISOString().slice(0, 10);
-  const from = days.reduce((a, b) => a < b ? a : b, cutoff);
+  // 先读取上一轮实际被屏蔽的日期。不能用全体基金返回行数代替 ETF 覆盖率，
+  // 也不能拿今天的市场大小要求几年前规模较小的市场。
+  const market = readMarketDays(db);
+  const gaps = [...market].filter(([date, m]) => date <= today && m.ALL?.nav_etfs != null &&
+    m.ALL.scale == null).map(([date]) => date);
+  const from = [...days, ...gaps].reduce((a, b) => a < b ? a : b, cutoff);
   // 与交易轴的来源判定一致。没有上交所快照时，须有全市场份额及同日行情。
   const published = db.prepare(`
     SELECT d.date, COUNT(*) n FROM dayinfo d JOIN share s ON s.date = d.date
     WHERE d.date BETWEEN ? AND ? AND strftime('%w', d.date) BETWEEN '1' AND '5'
       AND (d.has_sse = 1 OR d.has_ts = 1)
+      AND (d.date >= ? OR d.date IN (SELECT value FROM json_each(?)))
     GROUP BY d.date
     HAVING d.has_sse = 1 OR (d.has_ts = 1 AND COUNT(*) >= 800 AND d.date IN (SELECT date FROM quote))
-  `).all(from, today);
+  `).all(from, today, cutoff, JSON.stringify([...days, ...gaps]));
   const shares = new Map(published.map(({ date, n }) => [date, n]));
   const recent = [...new Set(days)].filter(d => shares.has(d)).sort().reverse();
   const rows = db.prepare("SELECT date, COUNT(*) n FROM nav WHERE date BETWEEN ? AND ? AND nav > 0 GROUP BY date ORDER BY date")
-    .all(from, today).filter(({ date }) => shares.has(date));
+    .all(days.reduce((a, b) => a < b ? a : b, cutoff), today).filter(({ date }) => shares.has(date));
   const byDate = new Map(rows.map(({ date, n }) => [date, n]));
   const history = rows.filter(({ date }) => date >= cutoff);
   const counts = history.map(({ n }) => n).sort((a, b) => a - b);
@@ -140,19 +147,41 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
     ) LIMIT 1
   `);
   const priority = recent.filter((date, i) =>
-    (byDate.get(date) ?? 0) < Math.max(shares.get(date) / 2, floor) || (i < 3 && missing.get(date))
+    (byDate.get(date) ?? 0) < shares.get(date) / 2 || (i < 3 && missing.get(date))
   );
-  const old = history.filter(({ n }) => n < floor).map(({ date }) => date);
-  const pending = new Set([...priority, ...old]);
+  // 只有旧库和首次入库日缺少真实计价统计时，才使用行数作保守补救。
+  const old = history.filter(({ date, n }) =>
+    market.get(date)?.ALL?.nav_etfs == null && n < floor && missing.get(date)
+  ).map(({ date }) => date);
+  const historyKey = "nav:repair-attempts";
+  const previous = metaGet(db, historyKey, {});
+  const attempts = {};
+  const backlog = new Set([...gaps.filter(d => shares.has(d) && missing.get(d)), ...old]);
+  const retryable = [];
+  for (const d of backlog) {
+    const last = Number(previous?.[d]);
+    // 近期迟报下一轮仍复查。陈年不可补记录冷却 30 天，以免每天重刷同一批。
+    const wait = d < cutoff ? 30 * 86400000 : 6 * 3600000;
+    if (Number.isFinite(last) && last <= now && now - last < wait) attempts[d] = last;
+    else retryable.push(d);
+  }
+  // 最近缺口从新到旧。旧库兜底维持原顺序。已尝试但尚未补齐的日期排到同组末尾。
+  const gapSet = new Set(gaps);
+  retryable.sort((a, b) => Number(gapSet.has(b)) - Number(gapSet.has(a)) ||
+    (Number(previous?.[a]) || 0) - (Number(previous?.[b]) || 0) ||
+    (gapSet.has(a) ? b.localeCompare(a) : a.localeCompare(b)));
+  const pending = new Set([...priority, ...retryable]);
   pending.delete(fetchedDate); // 快照阶段刚请求过的净值留给下次更新复核
   for (const date of [...pending].slice(0, maxDays)) {
     let values;
     try { values = await fetchNav(date); }
     catch { result.failed.push(date); continue; }
+    if (backlog.has(date)) attempts[date] = now;
     if (!values.size) continue;
     putNav(db, [...values].map(([code, value]) => [code, date, value]));
     result.written.push(date);
   }
+  metaSet(db, historyKey, attempts);
   return result;
 }
 

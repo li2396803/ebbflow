@@ -237,10 +237,16 @@ jobs:
           set -o pipefail
           # 跨区连接单个地址允许 3.5 秒，JSON 与报表依然共享原有总预算。
           node --network-family-autoselection-attempt-timeout=3500 --input-type=module -e '
-            import { appendFileSync } from "node:fs";
+            import { appendFileSync, readFileSync } from "node:fs";
             import { update } from "./scripts/update.mjs";
             const lookback = Number(process.env.LOOKBACK || 15);
             console.log("lookback =", lookback, "天");
+            if (process.env.GITHUB_EVENT_NAME === "push") {
+              const req = JSON.parse(readFileSync("ops/refresh-request.json", "utf8"));
+              const n = req.navDays ?? 12;
+              if (!Number.isSafeInteger(n) || n < 1 || n > 120) throw Error("补数天数超出范围");
+              process.env.NAV_HEAL_DAYS = String(n);
+            }
             const r = await update({ lookback });
             console.log("update() →", JSON.stringify(r));
             if (r?.sources?.sse?.denied || r?.sources?.szse?.attempts?.some(a => [401, 403, 429].includes(a.error?.status))) {
@@ -282,6 +288,12 @@ jobs:
               console.log("lastTradeDate:", m.lastTradeDate);
               console.log("区间:", m.range && (m.range.from + " ~ " + m.range.to + "（" + m.range.days + " 个交易日）"));
               console.log("规模:", JSON.stringify(m.counts));
+              const market = require("./site/data/market.json");
+              const gaps = market.dates.filter((d, i) => market.total.scale[i] == null);
+              console.log("NAV COVERAGE", JSON.stringify({ asOf: market.asOf, last: market.scaleAsOf,
+                counted: market.navCoverage?.total, remaining: gaps.length, recent: gaps.slice(-8),
+                pending: m.pendingNav, sources: m.sourceCoverage?.shares }));
+
               if (m.warnings && m.warnings.length) {
                 console.log("::warning::告警:", m.warnings.join(" | "));
               } else {

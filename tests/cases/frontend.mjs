@@ -154,3 +154,92 @@ test("汇总区分端点和区间内净值缺口，净申购不包含期初，�
   assertEq(pendingInRange(app, ["丙"], r).last, false);
   assertEq(pendingInRange(app, ["丁"], r).last, false);
 });
+
+test("数据包：跳过旧 SW 的 12 月 4 日旧键，校验同日修订，拒绝混入旧版日历", async () => {
+  const { createHash } = await import("node:crypto");
+  const { hasNewPublication } = await import("../../web/js/api.js");
+  const previous = globalThis.fetch;
+  const dates = ["2026-12-04", "2026-12-17"];
+  const market = { dates, total: { scale: [100, 200] } };
+  const sha = createHash("sha256").update(JSON.stringify(market)).digest("hex");
+  let meta = { lastTradeDate: dates[1], taxonomy: "v2", updatedAt: "2026-12-18T02:00:00Z",
+    files: { "market.json": sha, "charts-broad.json": sha } };
+  const calls = [];
+  try {
+    clearCache(); setTaxonomy("v2");
+    globalThis.fetch = async (url, options) => {
+      calls.push([url, options.cache]);
+      if (url.startsWith("data/meta.json?fresh=")) return Response.json(meta);
+      if (url === "data/market.json?v=" + sha) return Response.json({ dates, total: { scale: [100, 5] } });
+      if (url.startsWith("data/market.json?v=" + sha + "&fresh=")) return Response.json(market);
+      return Response.json({ dates: dates.slice(0, 1) });
+    };
+    assertEq((await load("meta")).lastTradeDate, dates[1]);
+    assertEq((await load("market")).total.scale[1], 200);
+    assertEq(calls.length, 3);
+    assert(calls.every(([, policy]) => policy === "no-store"));
+    assertEq(await hasNewPublication(), false);
+    meta = { ...meta, updatedAt: "2026-12-18T03:00:00Z", files: { "market.json": "a".repeat(64) } };
+    assertEq(await hasNewPublication(), true);
+    meta = { ...meta, lastTradeDate: dates[0] };
+    assertEq(await hasNewPublication(), false);
+    const error = await load("charts:broad").catch(e => e);
+    assert(error.detail?.mismatch);
+    assertEq(peek("charts:broad"), undefined);
+    assert(!calls.some(([url]) => url.startsWith("api/")));
+    clearCache(); setTaxonomy("legacy");
+    globalThis.fetch = async url => url.startsWith("data/legacy/meta.json?")
+      ? Response.json({ lastTradeDate: dates[1] }) : Response.json({ __dates: dates.slice(0, 1) });
+    await load("meta");
+    assert((await load("subs").catch(e => e)).detail?.mismatch);
+  } finally {
+    globalThis.fetch = previous; clearCache(); setTaxonomy("v2");
+  }
+});
+
+test("离线：清单先联网，断网只回落同口径和同版本，错误响应不能覆盖缓存", async () => {
+  const { createHash } = await import("node:crypto");
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const origin = "https://example.test";
+  const entries = new Map(), handlers = {};
+  const cache = {
+    async match(key) { return entries.get(key)?.clone(); },
+    async put(key, res) { entries.set(key, res); },
+    async keys(key) { return [...entries.keys()].filter(k => k.split("?")[0] === key.split("?")[0]); },
+    async delete(key) { return entries.delete(key); },
+  };
+  let reply;
+  runInNewContext(readFileSync(new URL("../../web/public/sw.js", import.meta.url), "utf8"), {
+    URL, Response, Headers, crypto: globalThis.crypto, __PRECACHE_ARRAY__: [],
+    self: { location: { origin }, addEventListener(event, fn) { handlers[event] = fn; } },
+    caches: { open: async () => cache },
+    fetch: async () => { if (!reply) throw Error("offline"); return reply.clone(); },
+  });
+  const request = async key => {
+    let response;
+    handlers.fetch({ request: new Request(origin + "/ebbflow/data/" + key), respondWith(p) { response = p; } });
+    return response;
+  };
+  reply = Response.json({ lastTradeDate: "2026-12-04" });
+  await request("meta.json?fresh=1");
+  reply = Response.json({ lastTradeDate: "2026-12-17" });
+  assertEq((await (await request("meta.json?fresh=2")).json()).lastTradeDate, "2026-12-17");
+  assertEq(entries.size, 1);
+  const real = { dates: ["2026-12-17"] };
+  const sha = createHash("sha256").update(JSON.stringify(real)).digest("hex");
+  reply = Response.json(real);
+  await request("market.json?v=" + sha);
+  reply = Response.json({ dates: ["2026-12-04"] });
+  await request("market.json?v=" + sha + "&fresh=3");
+  reply = new Response("unavailable", { status: 503 });
+  assertEq((await request("meta.json?fresh=4")).status, 503);
+  reply = null;
+  const offline = await request("meta.json?fresh=5");
+  assertEq(offline.headers.get("X-Ebbflow-Cache"), "offline");
+  assertEq((await offline.json()).lastTradeDate, "2026-12-17");
+  assertEq((await (await request("market.json?v=" + sha)).json()).dates[0], "2026-12-17");
+  assertEq((await request("market.json?v=" + "1".repeat(64))).ok, false);
+  assertEq((await request("legacy/meta.json?fresh=6")).ok, false);
+  assertEq(await request("meta.json?check=1"), undefined);
+});

@@ -2,8 +2,8 @@
 /* ==========================================================================
    coverage：低覆盖区间的判定与端点回退
    --------------------------------------------------------------------------
-   · 数据层的 coverage[i] ∈ [0,1] = 当日有数据的成分 / 成分总数
-   · <0.6 视为「低覆盖」：折线虚线 + 灰底；区间指标的期初/期末向前取最近达标日
+   · 数据层的 coverage[i] ∈ [0,1]，按历史规模加权，缺权重时使用估算
+   · <0.6 视为「低覆盖」：折线虚线 + 灰底；区间端点只允许在所选窗口内调整
    · 不做插值、不改数值：只是端点选择与视觉标注
    ========================================================================== */
 export const LOW_COVERAGE = 0.6;
@@ -20,23 +20,33 @@ export function isLow(coverage, i) {
   return typeof v === "number" ? v < LOW_COVERAGE : false;
 }
 
+// 期末最多回看一个常规周（与站点最近五个交易日的统计窗口一致）。
+// 历史分类可能含已退市成员，连续多年低覆盖不能把当期数据替换成多年前的值。
+const END_LOOKBACK = 5;
+
 /**
- * 端点回退：idx 落在低覆盖日时向前找最近达标日（不越界）。
- * 找不到达标日就保留原 idx（宁可不改，也不编造）。
+ * 期初向区间内找首个达标日，期末只在最近五个交易日内向前找。
+ * 找不到时保留原端点和低覆盖标记，不填值。显式缺净值仍交给消费方留空。
  * @param {number[]|null|undefined} coverage
  * @param {number} idx
+ * @param {number} [fromIdx]
+ * @param {number} [toIdx]
  */
-export function effectiveIndex(coverage, idx) {
-  if (!coverage || idx == null || idx < 0) return idx;
-  const start = Math.min(idx, coverage.length - 1);
-  // 优先向前（更早）找最近的达标日
-  let j = start;
-  while (j >= 0 && isLow(coverage, j)) j -= 1;
-  if (j >= 0) return j;
-  // 历史开头就没有达标日：向后找最近达标日，避免区间指标退化成"整段不可用"
-  let k = start;
-  while (k < coverage.length && isLow(coverage, k)) k += 1;
-  return k < coverage.length ? k : idx;
+export function effectiveIndex(coverage, idx, fromIdx = 0, toIdx = (coverage?.length ?? 0) - 1) {
+  if (!coverage || idx < fromIdx || idx > toIdx || idx >= coverage.length || !isLow(coverage, idx)) return idx;
+  const usable = i => Number.isFinite(coverage[i]) && coverage[i] >= LOW_COVERAGE;
+  if (idx === fromIdx) {
+    for (let i = idx + 1; i < Math.min(toIdx, coverage.length); i++) {
+      // 窗口内只剩一个可用点时，不能让首尾同时变成它并显示虚假的 0%。
+      if (usable(i)) return effectiveIndex(coverage, toIdx, fromIdx, toIdx) === i ? idx : i;
+    }
+  } else {
+    const floor = Math.max(fromIdx + 1, idx - END_LOOKBACK);
+    for (let i = idx - 1; i >= floor; i--) {
+      if (usable(i)) return i;
+    }
+  }
+  return idx;
 }
 
 /**

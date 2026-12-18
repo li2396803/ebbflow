@@ -54,7 +54,6 @@
 <link rel="stylesheet" href="css/base.css">
 <link rel="stylesheet" href="css/app.css">
 <link rel="stylesheet" href="css/charts.css">
-<link rel="preload" as="fetch" href="data/market.json" crossorigin>
 <!-- echarts 由 js/chart.js 在真正需要画图时注入：不阻塞首屏文本与 KPI -->
 </head>
 <body>
@@ -132,7 +131,7 @@
         <svg width="10" height="10" aria-hidden="true"><use href="#i-close"/></svg>
       </button>
     </span>
-    <button class="icon-btn desk-only" id="btnRefresh" type="button" aria-label="刷新数据" aria-disabled="true" title="重新抓取最新数据（仅本地服务 127.0.0.1:5188 可用）">
+    <button class="icon-btn desk-only" id="btnRefresh" type="button" aria-label="刷新数据" aria-disabled="true" title="重新加载最新发布的数据">
       <svg aria-hidden="true"><use href="#i-refresh"/></svg>
     </button>
     <button class="icon-btn" id="btnQuality" type="button" aria-label="数据质量" title="数据质量校验">

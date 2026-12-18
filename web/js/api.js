@@ -39,6 +39,7 @@ export const net = {
   /** 'static' | 'live' | 'error' | null */
   mode: null,
   lastError: "",
+  offlineCopy: false,
   /** 本地服务能力探测：/api/status 是否可达（决定「刷新」按钮是否可用） */
   hasService: false,
 };
@@ -121,7 +122,7 @@ async function parseJSONText(text) {
 }
 
 /** 网络错误/超时重试一次（300ms 退避）；HTTP 4xx 不重试（没意义） */
-async function getJSON(url, { timeout = TIMEOUT } = {}) {
+async function getJSON(url, { timeout = TIMEOUT, digest = "", probe = false } = {}) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeout);
   try {
@@ -129,20 +130,20 @@ async function getJSON(url, { timeout = TIMEOUT } = {}) {
       signal: ctrl.signal,
       headers: { accept: "application/json" },
       credentials: "same-origin",
-      cache: "no-cache",
+      cache: "no-store",
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const type = res.headers.get("content-type") || "";
-    if (!/json|javascript/i.test(type)) {
-      // 有些静态服务器会把 404 页面以 200 返回 text/html，这里识别并当作失败
-      const text = await res.text();
-      try {
-        return await parseJSONText(text);
-      } catch (e) {
-        throw new Error("返回内容不是 JSON");
-      }
+    if (res.headers.get("X-Ebbflow-Cache") === "offline") {
+      if (probe) return null;
+      net.offlineCopy = true;
     }
-    return await parseJSONText(await res.text());
+    const text = await res.text();
+    if (digest && globalThis.crypto?.subtle) {
+      const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+      const sha = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("");
+      if (sha !== digest) throw new ApiError("数据包版本不一致，请刷新", { mismatch: true });
+    }
+    return await parseJSONText(text);
   } finally {
     clearTimeout(timer);
   }
@@ -157,6 +158,30 @@ function paths(key) {
     return { static: `${dir}/charts-${encodeURIComponent(cat)}.json`, api: `${api}/charts/${encodeURIComponent(cat)}` };
   }
   return { static: `${dir}/${key}.json`, api: `${api}/${key}` };
+}
+
+// 即便仍由上一版的“缓存优先”SW 控制，入口也不会命中旧 meta。
+const bust = url => url + (url.includes("?") ? "&" : "?") + "fresh=" + Date.now();
+
+// 标签页恢复可见时只取小清单，遇到旧节点、离线副本或切换口径不刷新。
+export async function hasNewPublication() {
+  const meta = peek("meta");
+  if (!meta?.lastTradeDate) return false;
+  const next = await getJSON(bust(paths("meta").static) + "&check=1", { timeout: 8000, probe: true });
+  if (!next || meta !== peek("meta") || next.taxonomy !== meta.taxonomy) return false;
+  if (net.offlineCopy && next.lastTradeDate === meta.lastTradeDate && next.updatedAt === meta.updatedAt) return true;
+  return next.lastTradeDate > meta.lastTradeDate ||
+    (next.lastTradeDate === meta.lastTradeDate && Date.parse(next.updatedAt) > Date.parse(meta.updatedAt) &&
+      JSON.stringify(next.files) !== JSON.stringify(meta.files));
+}
+
+function checkAxis(key, data, meta) {
+  if (!meta?.lastTradeDate) return;
+  const axis = key === "subs" ? data.__dates : key === "market" || key.startsWith("charts:") ? data.dates : null;
+  const end = key === "tables" ? data.window?.to : axis?.[axis.length - 1];
+  if ((end && end !== meta.lastTradeDate) || (axis && meta.range?.days && axis.length !== meta.range.days)) {
+    throw new ApiError("数据日期不一致，请刷新", { mismatch: true });
+  }
 }
 
 /**
@@ -187,33 +212,41 @@ export function load(key) {
   if (inflight.has(cacheKey)) return inflight.get(cacheKey);
 
   const { static: staticUrl, api: apiUrl } = paths(key);
+  const meta = peek("meta");
+  const name = key.startsWith("charts:") ? "charts-" + key.slice(7) : key;
+  const digest = meta?.files?.[name + ".json"] || "";
+  const url = digest ? staticUrl + "?v=" + digest : bust(staticUrl);
   const p = (async () => {
-    const attempt = async (url) => {
+    const attempt = async (path, sha = "") => {
+      const read = async endpoint => {
+        const data = await getJSON(endpoint, { digest: sha });
+        if (!data || typeof data !== "object") throw new Error("空数据");
+        checkAxis(key, data, meta);
+        return data;
+      };
       try {
-        return await getJSON(url);
+        return await read(path);
       } catch (e) {
         if (e?.name === "AbortError" || /HTTP 4/.test(String(e?.message))) throw e;
-        // 网络错误 / 超时：退避 300ms 重试一次
         await sleep(RETRY_DELAY);
         ensureCurrent();
-        return await getJSON(url);
+        return await read(bust(path));
       }
     };
     let staticErr = null;
     try {
-      const data = await attempt(staticUrl);
-      if (!data || typeof data !== "object") throw new Error("空数据");
+      const data = await attempt(url, digest);
       ensureCurrent();
       net.mode = net.mode === "live" ? "live" : "static";
       cache.set(cacheKey, data);
       return data;
     } catch (e) {
       ensureCurrent();
+      if (digest || e?.detail?.mismatch) throw e; // 不能用另一个构建的 API 数据拼合已锁定的静态包
       staticErr = e;
     }
     try {
       const data = await attempt(apiUrl);
-      if (!data || typeof data !== "object") throw new Error("空数据");
       ensureCurrent();
       net.mode = "live";
       cache.set(cacheKey, data);
@@ -268,6 +301,7 @@ export async function refresh() {
 
 /** 清空缓存（refresh 后重新拉取） */
 export function clearCache() {
+  net.offlineCopy = false;
   cacheGeneration++;
   cache.clear();
   inflight.clear();
