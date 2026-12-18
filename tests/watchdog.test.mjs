@@ -73,7 +73,9 @@ function registry(t, upstream, clock = () => earlyTime) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const storage = { sql: { exec: (sql, ...args) => {
-    const rows = db.prepare(sql).all(...args);
+    // Cloudflare 的 SQL BLOB 是 ArrayBuffer，Node 22 的 SQLite 绑定则要求 TypedArray。
+    const rows = db.prepare(sql).all(...args.map(v => v instanceof ArrayBuffer ? new Uint8Array(v) : v));
+    for (const row of rows) if (row.body instanceof Uint8Array) row.body = row.body.slice().buffer;
     return { toArray: () => rows };
   } }, async sync() {} };
   return { idFromName: name => name, get: name => {
