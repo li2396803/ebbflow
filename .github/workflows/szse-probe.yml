@@ -10,6 +10,7 @@ on:
   pull_request:
     paths:
       - "lib/szse-report.mjs"
+      - "scripts/probe-publish.mjs"
       - "scripts/probe-szse-report.mjs"
       - "scripts/probe-szse-transport.mjs"
       - ".github/workflows/szse-probe.yml"
@@ -54,6 +55,15 @@ jobs:
         if: always()
         continue-on-error: true
         run: node scripts/probe-szse-transport.mjs
+      - name: Validate fund list publication metadata independently of confirmed daily shares
+        if: steps.probe.outcome == 'success'
+        run: |
+          node --network-family-autoselection-attempt-timeout=3500 --input-type=module - <<'JS'
+          import { probeOnce } from "./scripts/probe-publish.mjs";
+          const { szse } = await probeOnce(new Date(), { fetchSse: async () => null });
+          console.log("SZSE METADATA", JSON.stringify(szse));
+          if (szse.status !== "metadata" || !szse.date) console.log("::warning::Dated list metadata unavailable.");
+          JS
       - name: Independently compare archived official reports with live Tushare
         # PR 仅做公开下载和离线验证。避免向 PR 代码提供凭据或重复消耗查询预算。
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'

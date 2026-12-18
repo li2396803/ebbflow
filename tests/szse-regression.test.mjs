@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fetchSseDay, createSseBatch, fetchSzseSnapshot, fetchSzseHistory, fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
+import { fetchSseDay, createSseBatch, fetchSzseSnapshot, fetchSzseSnapshotMetadata, fetchSzseHistory, fetchSzseHistoryMetadata, sourceDiagnostic } from "../lib/sources.mjs";
 import { probeOnce } from "../scripts/probe-publish.mjs";
 
 // Synthetic fixtures mirror the official column names, units and pagination metadata.
@@ -340,4 +340,38 @@ test("SSE request budget aborts a stalled request without another attempt", asyn
     return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
   } }), { code: "BUDGET_EXCEEDED" });
   assert.equal(count, 1);
+});
+
+const notice = "当前规模<br>（万份）该字段T日晚间更新的T日规模仅供参考，以T+1日早间更新的T日规模为准（2026-12-17）";
+test("SZSE list probe reports the dated unit notice separately from the report date and reads one page", async () => {
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls++;
+    return page([snapshotRow(), snapshotRow("158000")], {
+      cols: { dqgm: notice }, pagecount: 2, recordcount: 3,
+    }, true);
+  };
+  const { szse } = await probeOnce(new Date(), { enabled: true, fetchSse: async () => null,
+    fetchSzse: () => fetchSzseSnapshotMetadata({ fetchImpl }) });
+  assert.equal(calls, 1);
+  assert.equal(szse.date, DATE);
+  assert.equal(szse.reportDate, "2026-12-18");
+  assert.equal(szse.status, "metadata");
+  assert.equal(szse.count, 3);
+  assert.equal(szse.checkedRows, 2);
+  const plain = await fetchSzseSnapshotMetadata({ fetchImpl: async () => page([snapshotRow()], {}, true) });
+  assert.equal(plain.sizeDate, null);
+  assert.equal(plain.reportDate, "2026-12-18");
+  assert.equal(plain.shares, undefined);
+});
+test("SZSE list rejects altered units, ambiguous notes, wrong dates and mid-download date changes", async () => {
+  for (const dqgm of [notice.replace("万份", "万元"), notice + "元", notice.replace("12-17","02-29")]) {
+    await assert.rejects(fetchSzseSnapshotMetadata({ fetchImpl: async () => page([snapshotRow()], { cols: { dqgm } }, true) }),
+      { code: dqgm.includes("02-29") ? "INVALID_DATE" : "UNIT_MISMATCH" });
+  }
+  let i = 0;
+  await assert.rejects(fetchSzseSnapshot({ fetchImpl: async () => page([snapshotRow(i ? "158001" : "158000")], {
+    cols: { dqgm: i ? notice.replace("12-17","12-16") : notice },
+    pagesize: 1, pageno: ++i, pagecount: 2, recordcount: 2,
+  }, true) }), { code: "PARTIAL_RESPONSE" });
 });

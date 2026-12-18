@@ -2,7 +2,7 @@
 // 每次运行只追加一行，写入 data/publish-log.json（随数据一起提交）。
 import fs from "node:fs";
 import path from "node:path";
-import { createSseBatch, fetchSzseSnapshot, candidateDates, sourceDiagnostic } from "../lib/sources.mjs";
+import { createSseBatch, fetchSzseSnapshotMetadata, candidateDates, sourceDiagnostic } from "../lib/sources.mjs";
 import { projectRoot, isMain } from "../lib/cli.mjs";
 
 const ROOT = projectRoot(import.meta.url);
@@ -19,7 +19,7 @@ function readLog() {
 
 /** @returns {Promise<object>} 本次探测结果 */
 export async function probeOnce(now = new Date(), {
-  enabled = process.env.SZSE !== "0", fetchSse = createSseBatch(), fetchSzse = fetchSzseSnapshot,
+  enabled = process.env.SZSE !== "0", fetchSse = createSseBatch(), fetchSzse = fetchSzseSnapshotMetadata,
 } = {}) {
   const bjTime = now.getTime() + 8 * 3600000;
   const today = new Date(bjTime).toISOString().slice(0, 10);
@@ -42,8 +42,8 @@ export async function probeOnce(now = new Date(), {
     szse = { date: null, count: 0, status: "skipped", code: "DISABLED" };
   } else try {
     const z = await fetchSzse();
-    const count = Object.keys(z.shares).length;
-    szse = { date: z.date, count, status: count ? "ok" : "empty", elapsedMs: Date.now() - started };
+    szse = { date: z.sizeDate, reportDate: z.reportDate, count: z.recordCount, checkedRows: z.checkedRows,
+      scope: "snapshot-metadata", status: z.recordCount ? "metadata" : "empty", elapsedMs: Date.now() - started };
   } catch (e) {
     szse = { date: null, count: 0, status: "error", elapsedMs: Date.now() - started, error: sourceDiagnostic(e) };
   }
@@ -58,7 +58,7 @@ if (isMain(import.meta.url)) {
   // 只保留最近 400 条，避免文件无限增长
   if (log.probes.length > 400) log.probes = log.probes.slice(-400);
   fs.writeFileSync(LOG, JSON.stringify(log) + "\n");
-  console.log("已记录：", entry.at, "| 深交所快照", JSON.stringify(entry.szse));
+  console.log("已记录：", entry.at, "| 深交所基金列表首页（计数为报表声明总数）", JSON.stringify(entry.szse));
   const days = Object.keys(entry.sse);
   console.log("上交所可用天数：", days.map((d) => `${d.slice(5)}=${entry.sse[d]}`).join(" "));
 }
