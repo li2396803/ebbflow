@@ -191,3 +191,16 @@ test("即使跨境分类已计价九成，遗漏的交易中 QDII 也不能造�
   putNav(db, [[code,date,1.212]]);
   assert.equal(loadStore(db,opts).subs.海外.pendingNav, undefined);
 });
+
+test("全市场已过覆盖线时也能核对三日以外的小类，旧日未披露记录冷却一天", async t => {
+  const db = setup(t);
+  seed(db);
+  const dates = [date,"2026-12-18","2026-12-21","2026-12-22"];
+  const later = now + 14*86400000;
+  const request = async () => Response.json({ ErrCode: 0, Data: { LSJZList: [] } });
+  const opts = { now:later, dates, includeBacklog:true };
+  assert.equal((await recover(db, { ...opts, request })).checked,1);
+  assert.equal((await recover(db, opts)).checked,0);
+  assert.equal((await recover(db, { ...opts, now:later+86400000 })).inserted,1);
+  assert.equal(navMap(db,date).get(code),1.212);
+});
