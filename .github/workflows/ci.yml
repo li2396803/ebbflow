@@ -37,7 +37,7 @@ jobs:
       - name: 单元测试与自检
         shell: bash
         run: |
-          node tests/runner.mjs
+          npm test
           node scripts/lint.mjs
           node scripts/repair-generated.mjs
 

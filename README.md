@@ -79,7 +79,7 @@ node -e 'console.log(Object.keys(require("node:sqlite")))' # 能打印导出即�
 | 来源 | 接口 | 用途 | 特点 |
 | --- | --- | --- | --- |
 | 上交所 | `commonQuery.do`（`STAT_DATE` 可回溯任意交易日） | 沪市每日份额 | 官方口径，比数据商晚 |
-| 深交所 | `ShowReport/data`（CATALOGID=1105，只给最新报告日） | 深市每日份额 | 快，历史靠回补 |
+| 深交所 | `scsj_fund_jjgm` 历史 XLSX + 同日 JSON 首页 | 深市每日份额 | 完整报表核验，1105 快照仅用于诊断 |
 | Tushare Pro | `fund_share` / `fund_nav` / `fund_basic` / `fund_daily` | 净值（规模与净申购的唯一来源）、名录、行情、**缺口补齐与交叉校验** | 有频率限制 |
 
 同一代码同一天只保留一行，写入按来源优先级裁决：
@@ -131,7 +131,8 @@ legacy 是原看板的 10 个大类与 86 个细分行业（773 只沪市成分�
 | 命令 | 作用 | 联网 |
 | --- | --- | --- |
 | `npm start` | 起本地服务，默认 `127.0.0.1:5188`；`PORT` 改端口，`--no-refresh` 关自动刷新 | 按需 |
-| `npm run update` | 增量更新：Tushare 当日份额/净值/行情 + 折算检测 + 上交所近 15 日 → 重算 → 构站 | 是 |
+| `npm run update` | 增量更新沪深交易所份额与 Tushare 数据，重算并构站 | 是 |
+| `npm run szse:collect` | 按质量报告和上交所发布记录补采最近六个可用日的深交所官方归档，不推送 | 缺档时 |
 | `npm run build` | 只用本地库重建 `site/`；空库时用 `data/series.json` 冷启动 | 否 |
 | `npm run backfill` | 全量回补份额历史，支持 `--from` `--to` `--source` `--limit` `--dry-run` `--no-resume` | 是 |
 | `npm run quotes` | 回补行情历史（折溢价、成交额、换手率的数据源），按日增量、跳过已有日期 | 是 |
@@ -181,7 +182,7 @@ ebbflow/
 └── docs/                数据、接口、分类、部署文档
 ```
 
-数据流：上交所与 Tushare → `lib/pipeline.mjs` 合并落库 → `lib/db.mjs`（SQLite）→ `lib/payloads.mjs` 派生载荷 → `lib/build/site.mjs` 写 `site/`。前端静态优先、`/api/*` 兜底。
+数据流：沪深交易所与 Tushare → `lib/pipeline.mjs` 合并落库 → `lib/db.mjs`（SQLite）→ `lib/payloads.mjs` 派生载荷 → `lib/build/site.mjs` 写 `site/`。前端静态优先、`/api/*` 兜底。
 
 构建与传输细节：
 
@@ -230,7 +231,7 @@ ebbflow/
 
 ## 已知限制
 
-1. **深市历史只能来自 Tushare**。深交所官方接口只有最新快照，已不再调用；看板为沪深合并口径，数值大于原看板（仅沪市）。
+1. 深交所在线下载可能超时。生产可以使用[经核验的官方归档](docs/SZSE-RECOVERY.md)，缺少合格报表时继续使用 Tushare。深市双源完整天数与公共记录一致率分开统计。
 2. **Tushare 需要 token 与积分**。没有 token 时 `npm run update` 仍可运行，但只有沪市数据，交叉校验以退出码 2 结束。
 3. **库与站点数据不入库**。新克隆用 `data/series.json` 冷启动，能出曲线但成分明细为空；`site/data/` 需要 `npm run build` 生成。
 4. **份额不等于资金流**。净流入是按当日净值折算的估算值，已剔除折算与上市首日，仍不含折溢价与申赎清单效应。

@@ -331,11 +331,16 @@ async function reconcileDb(db, args, fetchShares) {
     }
 
     const byCode = detail.slice(0, 200);
+    // 按市场单列双源交集。沪市完全一致时，深市仍可能只有一个来源。
+    const liveSz = tsSide.from === "live" ? new Map([...tsSide.map].filter(([c]) => /^1\d{5}$/.test(c))) : new Map();
+    const sz = compareCodes(szse, exchangeSrc, liveSz).stats;
+    const szStatus = !sz.both ? "unavailable" : sz.gt1 ? "differences" :
+      sz.onlyExchange || sz.onlyTs ? "incomplete" : "ok";
     days.push({
       date,
       perSource: {
         sse: { codes: sse.size },
-        szse: { codes: szse.size },
+        szse: { codes: szse.size, validation: { status: szStatus, ...sz } },
         exchange: { codes: exchange.size },
         ts: { codes: tsSide.map.size, from: tsSide.from, error: tsSide.error ?? null },
       },
@@ -397,6 +402,8 @@ async function reconcileDb(db, args, fetchShares) {
     jumpsInfo = { error: String(e?.message || e).slice(0, 120) };
   }
 
+  const checks = days.map(d => d.perSource.szse.validation);
+  const sumSz = key => checks.reduce((sum, d) => sum + d[key], 0);
   const summary = {
     generatedAt: new Date().toISOString(),
     days: days.length,
@@ -411,6 +418,12 @@ async function reconcileDb(db, args, fetchShares) {
     },
     subs: { checked: subBoth, inconsistent: subInconsistent, singleSource: subSingle },
     tsSource: tsFromCount,
+    szse: {
+      completeDays: checks.filter(d => d.status === "ok").length,
+      comparableDays: checks.filter(d => d.both > 0).length,
+      both: sumSz("both"), identical: sumSz("identical"), gt1: sumSz("gt1"),
+      onlyExchange: sumSz("onlyExchange"), onlyTs: sumSz("onlyTs"),
+    },
     dateAxis: { tradingOnly: !!tradeSet, all: all.length, compared: dates.length },
     worstCode,
     worstSub: worstSub ? { sub: worstSub.sub, relPct: worstSub.relPct, note: worstSub.note } : null,
@@ -456,6 +469,7 @@ async function reconcileDb(db, args, fetchShares) {
     else log(`小类层：同篮子（公共成分）${subBoth} 项全部在容差内`);
     if (jumpsInfo && !jumpsInfo.error) log(`可疑跳变（±30%）：${jumpsInfo.total} 处，其中未知原因 ${jumpsInfo.unknown} 处`);
     log(`ts 来源：现抓 ${tsFromCount.live} 天 / 库内 ${tsFromCount.db} 天 / 不可用 ${tsFromCount.unavailable} 天`);
+    log(`深市独立校验：完整 ${summary.szse.completeDays}/${days.length} 天，公共 ${summary.szse.both} 对，完全一致 ${summary.szse.identical} 对`);
     const verdict = code === 1 ? "（存在 >1% 分歧）" : code === 2 ? "（无法校验）" : "（容差内）";
     if (args.write) log(`写入：reconcile 表 ${written} 行，${path.relative(ROOT, args.out)}｜退出码 ${code}${verdict}`);
     else log(`未写入（--no-write）：reconcile 表与 quality.json 均未更新｜退出码 ${code}${verdict}`);

@@ -13,7 +13,8 @@
     "build": "node scripts/build.mjs",
     "backfill": "node scripts/backfill.mjs",
     "reconcile": "node scripts/reconcile.mjs",
-    "test": "node tests/runner.mjs",
+    "test": "node tests/runner.mjs && npm run test:szse",
+    "test:szse": "node --test tests/szse-regression.test.mjs tests/szse-report.test.mjs tests/szse-recovery.test.mjs tests/szse-publish.test.mjs tests/szse-evidence.test.mjs",
     "verify:origin": "node scripts/verify-origin.mjs",
     "lint": "node scripts/lint.mjs",
     "classify": "node scripts/classify.mjs --v2",
@@ -24,7 +25,9 @@
     "typecheck": "tsc -p jsconfig.json",
     "audit": "node scripts/audit-data.mjs",
     "repair": "node scripts/repair-generated.mjs",
-    "szse": "node scripts/szse-publish.mjs"
+    "szse": "node scripts/szse-publish.mjs",
+    "szse:collect": "node scripts/collect-szse.mjs",
+    "szse:probe": "node scripts/probe-szse-report.mjs"
   },
   "devDependencies": {
     "typescript": "^7.0.2",
@@ -37,6 +40,7 @@
     "url": "https://github.com/li2396803/ebbflow.git"
   },
   "dependencies": {
-    "echarts": "^5.5.0"
+    "echarts": "^5.5.0",
+    "read-excel-file": "9.3.29"
   }
 }

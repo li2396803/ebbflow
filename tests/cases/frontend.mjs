@@ -53,10 +53,13 @@ test("质量面板：一致率只涵盖共同记录，预期单源与实际来�
     assertMatch(body.innerHTML, /仅 Tushare（非预期） 0/);
     assertMatch(body.innerHTML, /深交所有记录 0\/2 天/);
     assertMatch(body.innerHTML, /上交所有记录 2\/2 天/);
+    assert(!body.innerHTML.includes("深市双源完整"), "旧报告不可推测完整校验天数");
+    q.detail.summary = { szse: { completeDays: 0, both: 0 } };
     assert(!body.innerHTML.includes("三源校验通过"), "未参与的来源不能视为通过");
     q.detail.days[1].perSource = { ...source, szse: { codes: 200 } };
     await openQuality({ quality: q });
     assertMatch(body.innerHTML, /深交所有记录 1\/2 天/);
+    assertMatch(body.innerHTML, /深市双源完整 0\/2 天 · 共同记录 0 条/);
   });
 });
 

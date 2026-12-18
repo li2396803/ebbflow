@@ -1,0 +1,16 @@
+{
+  "at": "2026-12-18T04:35:00.070Z",
+  "status": "error",
+  "requestedDate": "2026-12-16",
+  "date": null,
+  "count": 0,
+  "elapsedMs": 2722,
+  "error": {
+    "code": "NETWORK_ERROR",
+    "message": "官方报表网络请求失败",
+    "causeCode": "ETIMEDOUT",
+    "endpoint": "history-xlsx",
+    "date": "2026-12-16",
+    "elapsedMs": 2721
+  }
+}

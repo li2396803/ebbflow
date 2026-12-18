@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-11",
+  "file": "szse-history-2026-12-11.xlsx",
+  "url": "https://www.szse.cn/api/report/ShowReport?SHOWTYPE=xlsx&CATALOGID=scsj_fund_jjgm&TABKEY=tab1&jjlb=ETF&txtStart=2026-12-11&txtEnd=2026-12-11",
+  "status": 200,
+  "contentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;charset=GBK",
+  "bytes": 27488,
+  "sha256": "cba86184228e94da8cf2a2b4718c72b9956d2d7722c218c23d7d5ae675f72ea4",
+  "fetchedAt": "2026-12-18T04:23:47.819759+00:00",
+  "ms": 6721
+}

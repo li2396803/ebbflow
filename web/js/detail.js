@@ -912,6 +912,10 @@ function renderQuality(q) {
   const rate = hasComparison ? ((s.agree ?? 0) / s.checked) * 100 : null;
   const status = !hasComparison ? "无可比对记录" : s.ok === true ? "未触发校验告警" : s.ok === false ? "存在分歧" : "校验结论不可用";
   const sourceDays = Array.isArray(q.detail?.days) ? q.detail.days : [];
+  const sz = q.detail?.summary?.szse;
+  const szseCoverage = Number.isInteger(sz?.completeDays) && sourceDays.length
+    ? `<span class="chip ${sz.completeDays === sourceDays.length ? "chip--line" : "chip--warn"}">深市双源完整 ${esc(sz.completeDays)}/${sourceDays.length} 天 · 共同记录 ${esc(cnum(sz.both, 0))} 条</span>`
+    : "";
   // 老的数据包没有逐日来源信息，不应把未知覆盖率显示成 0。
   const sourceCoverage = [["sse", "上交所"], ["szse", "深交所"], ["ts", "Tushare"]]
     .map(([key, label]) => {
@@ -941,6 +945,7 @@ function renderQuality(q) {
       <span class="chip chip--line">仅 Tushare（非预期） ${esc(cnum(s.onlyTs, 0))}</span>
       <span class="chip chip--line">仅 Tushare（预期单源） ${esc(cnum(s.onlyTsExpected, 0))}</span>
       ${sourceCoverage}
+      ${szseCoverage}
       ${
         hasComparison && Number.isFinite(s.rates?.identical)
           ? `<span class="chip chip--line">完全一致 ${esc((s.rates.identical * 100).toFixed(2))}%</span>`
