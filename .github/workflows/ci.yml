@@ -100,6 +100,9 @@ jobs:
             npm install --no-audit --no-fund --package-lock=false
           fi
 
+      - name: 交易所发布探测、跨日及整表校验
+        run: node --test ops/timing/*.test.mjs
+
       - name: 调度补偿离线回归
         run: node --test tests/watchdog.test.mjs tests/publication.test.mjs tests/qdii-nav.test.mjs tests/liquidation.test.mjs tests/closure.test.mjs tests/monitor.test.mjs
 
