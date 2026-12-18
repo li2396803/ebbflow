@@ -16,12 +16,4 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - id: measure
-        run: node scripts/diagnose-direct.mjs
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: szse-full-https
-          path: probe/
-          retention-days: 7
+      - run: node scripts/diagnose-direct.mjs
