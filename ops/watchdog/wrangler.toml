@@ -7,6 +7,7 @@ preview_urls = false
 [vars]
 DISPATCH_ENABLED = "false"
 EARLY_ENABLED = "false"
+MONITOR_ENABLED = "true"
 
 [triggers]
 crons = ["7,27,47 1 * * MON-SAT", "47 2 * * MON-SAT", "47 15 * * MON-FRI"]
@@ -18,3 +19,17 @@ class_name = "Slots"
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Slots"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = false
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+head_sampling_rate = 1
+
+[observability.issues]
+enabled = true

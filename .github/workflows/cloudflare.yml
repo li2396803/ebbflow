@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: "24"
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: node --test tests/watchdog.test.mjs
+      - run: node --test tests/watchdog.test.mjs tests/monitor.test.mjs
       - name: Compile with Wrangler and validate bindings
         working-directory: ops/watchdog
         run: |
@@ -62,7 +62,7 @@ jobs:
         run: |
           if [[ "$HAS_ACCOUNT" != true || "$HAS_CREDENTIAL" != true ]]; then
             echo "::warning::Worker build verified, deployment skipped. Configure CLOUDFLARE_ACCOUNT_ID and CLOUDFLARE_API_TOKEN."
-            echo '### Cloudflare 尚未发布，缺少部署配置' >> "$GITHUB_STEP_SUMMARY"
+            echo '### 本次未通过 Actions 重新部署 Worker，已有 Cloudflare 部署不受影响' >> "$GITHUB_STEP_SUMMARY"
             if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
             exit 0
           fi

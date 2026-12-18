@@ -415,6 +415,10 @@ jobs:
           echo "::error::连续多次推送失败"
           exit 1
 
+      - name: 生成 Cloudflare 页面资源校验清单
+        if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master'
+        run: node ops/pages/build-shell.mjs site
+
       # 把构建好的静态站点打成可下载产物：从 Actions 页面下载 zip 即可离线打开/托管
       - name: 上传站点产物
         if: success()
@@ -467,6 +471,8 @@ jobs:
       - name: 发布到 GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+        # 提交可能已生效但轮询中断。仅允许有本轮摘要的原站继续只读验收，不重复提交。
+        continue-on-error: ${{ github.repository == 'li2396803/ebbflow' && needs.update.outputs.digest != '' }}
       - uses: actions/checkout@v4
         if: github.repository == 'li2396803/ebbflow'
         with:
@@ -476,4 +482,16 @@ jobs:
         if: github.repository == 'li2396803/ebbflow'
         env:
           PAGES_DIGEST: ${{ needs.update.outputs.digest }}
-        run: node scripts/verify-publication.mjs
+          DEPLOY_OUTCOME: ${{ steps.deployment.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DEPLOY_OUTCOME" == failure ]]; then
+            echo "::warning::Pages 未确认发布，正在核对本轮构建摘要和线上分片。"
+          elif [[ "$DEPLOY_OUTCOME" != success ]]; then
+            exit 1
+          fi
+          node scripts/verify-publication.mjs
+          if [[ "$DEPLOY_OUTCOME" == failure ]]; then
+            echo "Pages 回执异常，已确认线上文件与本轮构建一致，无需重复发布。" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

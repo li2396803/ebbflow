@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
   push:
     branches: [master]
-    paths: [package.json]
+    paths: [package.json, "web/**", vite.config.mjs, ops/pages/build-shell.mjs]
 
 permissions:
   contents: read
@@ -93,6 +93,10 @@ jobs:
         if: github.repository == 'li2396803/ebbflow' && steps.deployable.outputs.ok == 'true'
         run: node scripts/verify-publication.mjs prepare
 
+      - name: 生成 Cloudflare 页面资源校验清单
+        if: github.repository == 'li2396803/ebbflow' && github.ref == 'refs/heads/master'
+        run: node ops/pages/build-shell.mjs site
+
       - uses: actions/configure-pages@v5
         if: steps.deployable.outputs.ok == 'true'
 
@@ -114,6 +118,7 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v4
+        continue-on-error: ${{ github.repository == 'li2396803/ebbflow' && needs.build.outputs.digest != '' }}
       - uses: actions/checkout@v4
         if: github.repository == 'li2396803/ebbflow'
         with:
