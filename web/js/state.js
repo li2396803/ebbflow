@@ -8,7 +8,7 @@
    ========================================================================== */
 
 import { addMonths, clamp, isDesktop } from "./util.js";
-import { coverageOf, effectiveIndex, isLow } from "./coverage.js";
+import { pendingDates, coverageOf, effectiveIndex, isLow } from "./coverage.js";
 
 /* ------------------------------- 常量 ------------------------------- */
 export const METRICS = [
@@ -632,11 +632,12 @@ export function computeStats(subsPayload, r = range(), chartOf = null) {
       firstIdx: firstIdxEff,
       lastIdx: lastIdxEff,
       scale: entry.scale ?? null,
-      flow: entry.pendingNav?.some(d => d > dates[r.fromIdx] && d <= dates[r.toIdx]) ? null :
+      flow: pendingDates(entry, "flow").some(d => d > dates[r.fromIdx] && d <= dates[r.toIdx]) ? null :
         flowInRange(entry, r.fromIdx, r.toIdx, chartSeries?.flow),
       coverage,
       lowStart,
       lowEnd,
+      navClosures: entry.navClosures,
       pendingStart,
       pendingEnd,
       lowCoverage: lowStart || lowEnd || isLow(coverage, r.fromIdx) || isLow(coverage, r.toIdx),

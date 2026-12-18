@@ -3,6 +3,7 @@
    ========================================================================== */
 
 import { cnum, download, esc, fmtPct, fmtSigned, skeletonRows, toCSV, toneColor, isDark, emptyState } from "./util.js";
+import { closureNote } from "./coverage.js";
 import { flowEstimate, catLabelOf } from "./views.js";
 import { attachQuotes, quoteEnabled } from "./quote.js";
 import { rangeContext, decorateRows, endpointNote, APPROX_TIP } from "./etf-range.js";
@@ -320,12 +321,14 @@ function syncStar() {
 
 function navNotice(app, entry) {
   const { from, to } = state.rangeInfo;
-  const missing = (entry?.pendingNav || []).filter(d => d >= from && d <= to);
-  if (!missing.length) return "";
+  const closure = closureNote([entry], state.rangeInfo);
+  const missing = (entry?.pendingNav || []).filter(d => d >= from && d <= to && !entry.navClosures?.includes(d));
+  if (!missing.length && !closure) return "";
   const asOf = app.meta?.sourceCoverage?.date;
   const disclosure = asOf ? `份额截至 ${asOf}。` : "";
   const when = missing.length > 3 ? `${missing.length} 天（最近 3 天为 ${missing.slice(-3).join("、")}）` : missing.join("、");
-  const text = `${disclosure}${when} 的净值覆盖不足，受影响的规模、涨跌及净申购留空。`;
+  const unavailable = missing.length ? `${when} 的净值覆盖不足，受影响的规模、涨跌及净申购留空。` : "";
+  const text = disclosure + closure + unavailable;
   return `<p class="t-2xs dim" role="note">${esc(text)}</p>`;
 }
 

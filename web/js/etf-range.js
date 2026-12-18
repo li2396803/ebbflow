@@ -9,7 +9,7 @@
    ========================================================================== */
 import { load } from "./api.js";
 import { state } from "./state.js";
-import { coverageOf, effectiveIndex } from "./coverage.js";
+import { pendingDates, coverageOf, effectiveIndex } from "./coverage.js";
 
 /** @type {Map<string, Promise<any>>} */
 const loading = new Map();
@@ -118,7 +118,7 @@ export async function rangeContext(app, subName, rows) {
       ? ((endScale - startScale) / Math.abs(startScale)) * 100
       : null;
   // 审计口径：区间净申购 = Σ[i0+1..i1]，排除期初当天（属于上一区间）
-  const flowSum = dated.some(d => d > r.from && d <= r.to) ? null : sumRange(flowArr, i0 + 1, i1);
+  const flowSum = pendingDates(entry, "flow").some(d => d > r.from && d <= r.to) ? null : sumRange(flowArr, i0 + 1, i1);
   // 小类缺净值时不能把少数已计价成分归一化成 100%。
   const totalScale = pendingWeight ? null : (rows || []).reduce((acc, x) => acc + (Number.isFinite(x?.scale) ? x.scale : 0), 0);
   const latestIdx = scale.length - 1;

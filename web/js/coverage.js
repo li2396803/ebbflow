@@ -73,3 +73,23 @@ export function lowSpans(coverage, a, b) {
   if (start >= 0) spans.push([start, hi]);
   return spans;
 }
+
+/** 旧数据没有独立的净申购缺口。新数据的空数组表示该小类净申购可用。 */
+export function pendingDates(entry, metric) {
+  return (metric === "flow" ? entry?.pendingFlow : null) ?? entry?.pendingNav ?? [];
+}
+
+/** 只解释数据包明确标记的休市日，不根据交易日或份额自行推断。 */
+export function closureNote(entries, range) {
+  const dates = new Map();
+  for (const entry of entries) {
+    for (const date of entry?.navClosures ?? []) {
+      if (date < range.from || date > range.to) continue;
+      dates.set(date, dates.get(date) || pendingDates(entry, "flow").includes(date));
+    }
+  }
+  return [...dates].map(([date, missing]) =>
+    `${date} 纽约休市，159822 暂停申赎，无同日净值，相关分类当日规模留空。` +
+    (missing ? "当日净申购无法核实。" : "官方份额未变，159822 当日净申购为零，其他成分照常计入。")
+  ).join(" ");
+}
