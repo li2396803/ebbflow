@@ -9,11 +9,29 @@ export class Slots {
     this.storage = ctx.storage;
     setup(ctx.storage.sql);
     ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS sent (slot TEXT PRIMARY KEY)");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS publication_checks (minute INTEGER PRIMARY KEY, summary TEXT NOT NULL)");
   }
 
   async fetch(req) {
     const url = new URL(req.url);
     if (req.method === "GET") return exchange(this.storage, url.pathname);
+    // Internal binding only. Public fetch() only serves fixed authenticated GET paths.
+    if (req.method === "POST" && req.url === "https://slots.internal/check") {
+      const {scheduledTime, health} = await req.json();
+      const minute = Math.floor(scheduledTime / 60000);
+      const summary = JSON.stringify(health);
+      if (!Number.isSafeInteger(scheduledTime) || ![67,87,107,167,947].includes(minute % 1440) ||
+          !summary || summary.length > 1024) return new Response(null, {status:400});
+      const sql = this.storage.sql;
+      sql.exec("INSERT OR IGNORE INTO publication_checks VALUES (?,?)", minute, summary);
+      // All five UTC triggers are on the same calendar day in Shanghai. Keep 30 days including today.
+      sql.exec("DELETE FROM publication_checks WHERE minute < (SELECT (MAX(minute)/1440-29)*1440 FROM publication_checks)");
+      const [counts] = sql.exec(`SELECT COUNT(*) AS checks,
+        COUNT(*) FILTER (WHERE json_extract(summary, '$.problem')=1) AS problems
+        FROM publication_checks`).toArray();
+      await this.storage.sync();
+      return Response.json(counts);
+    }
     const key = url.pathname.slice(1);
     if (req.method !== "POST" || !/^\d{4}-\d\d-\d\d:(am|pm)$/.test(key)) return new Response(null, { status: 400 });
     const row = this.storage.sql.exec("INSERT OR IGNORE INTO sent VALUES (?) RETURNING slot", key).toArray();
@@ -29,10 +47,32 @@ export async function tick(scheduledTime, env, now = Date.now(), request = fetch
   if ((!early && !["02:47", "15:47"].includes(time)) || now < scheduledTime || now - scheduledTime > 900000) {
     return "outside-check";
   }
-  const slot = slotFor(scheduledTime, early ? "early" : time === "02:47" ? "am" : "pm");
-  if (env.MONITOR_ENABLED === "true" && env.DISPATCH_ENABLED !== "true") {
+  const readOnly = env.MONITOR_ENABLED === "true" && env.DISPATCH_ENABLED !== "true";
+  let slot;
+  try {
+    slot = slotFor(scheduledTime, early ? "early" : time === "02:47" ? "am" : "pm");
+  } catch (error) {
+    // A missing trading calendar disables dispatch and exchange probes, never public integrity checks.
+    if (!readOnly || !["calendar-unknown", "calendar-gap", "outside-slot"].includes(error.message)) throw error;
+    slot = {target:null, am:false, early, calendar:error.message};
+  }
+  if (readOnly) {
     const health = await monitor(slot, env, now, request);
-    if (health.site !== "in-sync" || (!early && slot.am && health.origin < slot.target)) {
+    if (slot.calendar) health.calendar = slot.calendar;
+    health.problem = health.site !== "in-sync" ||
+      Boolean(health.audit && health.audit !== "verified") ||
+      (!early && slot.am && health.origin < slot.target);
+    try {
+      const stub = env.SLOTS.get(env.SLOTS.idFromName("ebbflow"));
+      const reply = await stub.fetch("https://slots.internal/check", {
+        method:"POST", body:JSON.stringify({scheduledTime, health})
+      });
+      if (!reply.ok) throw Error("history-failed");
+      const count = await reply.json();
+      health.checks30d = count.checks;
+      health.problems30d = count.problems;
+    } catch { health.history = "unavailable"; }
+    if (health.problem || health.history) {
       console.warn("publication-check", JSON.stringify(health));
     }
     return JSON.stringify(health);
