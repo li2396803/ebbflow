@@ -2,7 +2,7 @@
 // 每次运行只追加一行，写入 data/publish-log.json（随数据一起提交）。
 import fs from "node:fs";
 import path from "node:path";
-import { fetchSseDay, fetchSzseSnapshot, candidateDates } from "../lib/sources.mjs";
+import { fetchSseDay, fetchSzseSnapshot, candidateDates, sourceDiagnostic } from "../lib/sources.mjs";
 import { projectRoot, isMain } from "../lib/cli.mjs";
 
 const ROOT = projectRoot(import.meta.url);
@@ -33,11 +33,15 @@ export async function probeOnce(now = new Date()) {
       sse[d] = -1;
     }
   }
+  const started = Date.now();
   let szse = { date: null, count: 0 };
   try {
     const z = await fetchSzseSnapshot();
-    szse = { date: z.date, count: Object.keys(z.shares).length };
-  } catch {}
+    const count = Object.keys(z.shares).length;
+    szse = { date: z.date, count, status: count ? "ok" : "empty", elapsedMs: Date.now() - started };
+  } catch (e) {
+    szse = { date: null, count: 0, status: "error", elapsedMs: Date.now() - started, error: sourceDiagnostic(e) };
+  }
   const at = now.toISOString().replace("T", " ").slice(0, 19) + "Z";
   return { at, sse, szse };
 }
