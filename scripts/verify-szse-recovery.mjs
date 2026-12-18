@@ -65,6 +65,6 @@ if (isMain(import.meta.url)) {
   const report = await verifySzseRecovery();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(report, null, 2) + "\n");
-  console.log(JSON.stringify({ status: report.status, reason: report.reason, summary: report.summary, days: report.days.map((d) => ({ date: d.date, status: d.status, officialCount: d.officialCount, tushareCount: d.tushareCount, stats: d.stats })) }, null, 2));
+  console.log(JSON.stringify({ status: report.status, reason: report.reason, summary: report.summary, days: report.days.map((d) => ({ date: d.date, status: d.status, reason: d.reason, officialCount: d.officialCount, tushareCount: d.tushareCount, stats: d.stats, onlyOfficialCodes: d.onlyOfficialCodes, onlyTushareCodes: d.onlyTushareCodes })) }, null, 2));
   process.exitCode = report.status === "ok" ? 0 : report.status === "differences" ? 1 : 2;
 }

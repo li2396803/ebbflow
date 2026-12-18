@@ -1,0 +1,131 @@
+{
+  "generatedAt": "2026-12-18T04:35:00.480Z",
+  "status": "unavailable",
+  "scope": "现有行业分类内的深市 ETF，同日同代码份额（万份）",
+  "dates": [
+    "2026-12-10",
+    "2026-12-11",
+    "2026-12-14",
+    "2026-12-15",
+    "2026-12-16"
+  ],
+  "days": [
+    {
+      "date": "2026-12-10",
+      "status": "ok",
+      "officialCount": 781,
+      "tushareCount": 781,
+      "rawSha256": "e84ee9b3605a7d2c70db58454948a1475b9da341c2786807cc05e9d03b24eb67",
+      "stats": {
+        "both": 760,
+        "identical": 760,
+        "le0_1": 0,
+        "le1": 0,
+        "gt1": 0,
+        "onlyExchange": 0,
+        "onlyTs": 0,
+        "onlyTsExpected": 0
+      },
+      "differences": [],
+      "onlyOfficialCodes": [],
+      "onlyTushareCodes": []
+    },
+    {
+      "date": "2026-12-11",
+      "status": "ok",
+      "officialCount": 781,
+      "tushareCount": 781,
+      "rawSha256": "cba86184228e94da8cf2a2b4718c72b9956d2d7722c218c23d7d5ae675f72ea4",
+      "stats": {
+        "both": 760,
+        "identical": 760,
+        "le0_1": 0,
+        "le1": 0,
+        "gt1": 0,
+        "onlyExchange": 0,
+        "onlyTs": 0,
+        "onlyTsExpected": 0
+      },
+      "differences": [],
+      "onlyOfficialCodes": [],
+      "onlyTushareCodes": []
+    },
+    {
+      "date": "2026-12-14",
+      "status": "ok",
+      "officialCount": 781,
+      "tushareCount": 781,
+      "rawSha256": "3157917fb3a82eef6d70aa8436a3b6828e1e20c00a1c6f6f2ce1c038d53839de",
+      "stats": {
+        "both": 760,
+        "identical": 760,
+        "le0_1": 0,
+        "le1": 0,
+        "gt1": 0,
+        "onlyExchange": 0,
+        "onlyTs": 0,
+        "onlyTsExpected": 0
+      },
+      "differences": [],
+      "onlyOfficialCodes": [],
+      "onlyTushareCodes": []
+    },
+    {
+      "date": "2026-12-15",
+      "status": "incomplete",
+      "officialCount": 782,
+      "tushareCount": 781,
+      "rawSha256": "7059d22d0c4f5a641e07a02350a9449ded293b2d6975b1eb0fb1de2955d2a157",
+      "reason": "TUSHARE_COVERAGE_INCOMPLETE",
+      "stats": {
+        "both": 760,
+        "identical": 760,
+        "le0_1": 0,
+        "le1": 0,
+        "gt1": 0,
+        "onlyExchange": 1,
+        "onlyTs": 0,
+        "onlyTsExpected": 0
+      },
+      "differences": [],
+      "onlyOfficialCodes": [
+        "158060"
+      ],
+      "onlyTushareCodes": []
+    },
+    {
+      "date": "2026-12-16",
+      "status": "incomplete",
+      "officialCount": 784,
+      "tushareCount": 782,
+      "rawSha256": "22f1b51f5df6542d01a6789f21eae4fc44b91e724ef8f324550abc2ea5cd0305",
+      "reason": "TUSHARE_COVERAGE_INCOMPLETE",
+      "stats": {
+        "both": 761,
+        "identical": 761,
+        "le0_1": 0,
+        "le1": 0,
+        "gt1": 0,
+        "onlyExchange": 2,
+        "onlyTs": 0,
+        "onlyTsExpected": 0
+      },
+      "differences": [],
+      "onlyOfficialCodes": [
+        "158091",
+        "158110"
+      ],
+      "onlyTushareCodes": []
+    }
+  ],
+  "diagnostics": [],
+  "summary": {
+    "both": 3801,
+    "identical": 3801,
+    "le0_1": 0,
+    "le1": 0,
+    "gt1": 0,
+    "onlyExchange": 3,
+    "onlyTs": 0
+  }
+}

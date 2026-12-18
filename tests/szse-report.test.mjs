@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { parseSzseReport, fetchSzseReport } from "../lib/szse-report.mjs";
+import { networkDiagnostic, fetchSzseHistoryMetadata } from "../lib/sources.mjs";
 
 const DATE = "2026-12-17";
 const MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
@@ -132,4 +133,71 @@ test("network budget also cancels stalled response body reads", async () => {
 test("oversized declared or streamed bodies never reach the XLSX parser", async () => {
   await assert.rejects(fetchSzseReport(DATE, { fetchImpl: async () => reportResponse("x", { "content-length": "10485761" }) }), { code: "BODY_TOO_LARGE" });
   await assert.rejects(fetchSzseReport(DATE, { fetchImpl: async () => reportResponse(Buffer.alloc(10485761)) }), { code: "BODY_TOO_LARGE" });
+});
+
+function aggregateNetworkFailure(count = 2) {
+  const errors = Array.from({ length: count }, (_, i) => Object.assign(new Error("secret-proxy-credential"), {
+    code: i % 2 ? "ENETUNREACH" : "ETIMEDOUT", syscall: "connect",
+    address: i % 2 ? "2001:db8::10" : "203.0.113.10", port: 443,
+    url: "https://user:secret-proxy-credential@proxy.invalid/", headers: { authorization: "secret-proxy-credential" },
+  }));
+  const cause = Object.assign(new AggregateError(errors, "secret-proxy-credential"), { code: "ETIMEDOUT" });
+  return new TypeError("secret-proxy-credential", { cause });
+}
+
+test("connection diagnostics retain only bounded allowed fields", () => {
+  const result = networkDiagnostic(aggregateNetworkFailure(12), { redactAddresses: false });
+  assert.equal(result.causeCode, "ETIMEDOUT");
+  assert.equal(result.cause.name, "AggregateError");
+  assert.equal(result.cause.errors.length, 8);
+  assert.equal(result.cause.errorsTruncated, 4);
+  assert.deepEqual(result.cause.errors[0], {
+    name: "Error", code: "ETIMEDOUT", syscall: "connect", address: "203.0.113.10", port: 443,
+  });
+  assert.equal(JSON.stringify(result).includes("secret-proxy-credential"), false);
+  assert.equal(JSON.stringify(result).includes("proxy.invalid"), false);
+});
+
+test("connection diagnostics redact addresses and terminate on cyclic causes", () => {
+  const error = aggregateNetworkFailure();
+  error.cause.errors[0].cause = error;
+  const result = networkDiagnostic(error, { redactAddresses: true });
+  assert.equal(result.cause.errors[0].address, "[redacted]");
+  assert.equal(result.cause.errors[1].address, "[redacted]");
+  const serialized = JSON.stringify(result);
+  assert.equal(serialized.includes("203.0.113.10"), false);
+  assert.equal(serialized.includes("2001:db8::10"), false);
+  assert.ok(serialized.length < 1500);
+});
+
+test("XLSX errors preserve connection causes without retry or sensitive messages", async () => {
+  let calls = 0;
+  await assert.rejects(fetchSzseReport(DATE, { fetchImpl: async () => {
+    calls++;
+    throw aggregateNetworkFailure();
+  } }), error => {
+    assert.equal(error.code, "NETWORK_ERROR");
+    assert.equal(error.details.causeCode, "ETIMEDOUT");
+    assert.equal(error.details.cause.errors[0].syscall, "connect");
+    assert.equal(error.details.cause.errors[1].code, "ENETUNREACH");
+    assert.equal(error.details.endpoint, "history-xlsx");
+    assert.equal(JSON.stringify({ message: error.message, ...error.details }).includes("secret-proxy-credential"), false);
+    return true;
+  });
+  assert.equal(calls, 1);
+});
+
+test("JSON errors keep the existing retry count while adding safe connection details", async () => {
+  let calls = 0;
+  await assert.rejects(fetchSzseHistoryMetadata(DATE, { fetchImpl: async () => {
+    calls++;
+    throw aggregateNetworkFailure();
+  } }), error => {
+    assert.equal(error.code, "NETWORK_ERROR");
+    assert.equal(error.details.cause.errors[0].code, "ETIMEDOUT");
+    assert.equal(error.details.page, 1);
+    assert.equal(error.message.includes("secret-proxy-credential"), false);
+    return true;
+  });
+  assert.equal(calls, 2);
 });

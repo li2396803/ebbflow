@@ -117,3 +117,36 @@ node scripts/verify-szse-recovery.mjs --output .run/szse-recovery-verification.j
 
 合并后仍需运行正常 update/reconcile，并检查生产 `quality.json` 的逐日 `perSource.szse.codes`
 与公共代码数。未经实际生产重算，不应把原有覆盖为零的报告手工改为成功。
+
+## GitHub 实际验收结果（2026-12-18）
+
+提交 `2b8103f` 的 [Linux/Windows CI](https://github.com/li2396803/ebbflow/actions/runs/50225703030)
+均通过：原有测试 50 通过、2 因空库跳过，新增 SZSE 测试 69 通过，构建与类型检查通过。
+6 份原始文件也在隔离的内存数据库中成功验收入库，共 4,693 条，未改生产数据。
+
+[独立诊断运行](https://github.com/li2396803/ebbflow/actions/runs/50225702766) 的实际内容如下：
+
+- GitHub Runner 的 Node 官方下载失败：`NETWORK_ERROR / ETIMEDOUT`，耗时 2,722 毫秒，
+  没有 HTTP 状态码。这是网络连接失败，不能写成 403 拒绝，也不能因为步骤呈绿色而称为成功。
+- GitHub 使用仓库已有 Tushare 凭证，成功查询五日数据，与本 PR 保存的官方原始报表独立比较。
+- 原质量报告中的 3,801 条预期 Tushare 单源记录，全部找到同日同代码的官方记录，数值全部一致。
+- 另有 3 条仅官方有值，因此总体保留 `unavailable`、对应两日为 `incomplete`，没有伪报全量通过。
+
+| 日期 | 官方全报表 | Tushare 深市记录 | 分类范围内公共记录 | 完全一致 | 仅官方有值 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 2026-12-10 | 781 | 781 | 760 | 760 | 无 |
+| 2026-12-11 | 781 | 781 | 760 | 760 | 无 |
+| 2026-12-14 | 781 | 781 | 760 | 760 | 无 |
+| 2026-12-15 | 782 | 781 | 760 | 760 | 158060 |
+| 2026-12-16 | 784 | 782 | 761 | 761 | 158091、158110 |
+
+以上缺项只说明本次 Tushare 查询没有对应记录，不据此推断交易所或 Tushare 数值错误。
+原始诊断输出保存在 [result.json](evidence/szse-recovery-2026-12-18/result.json) 和
+[cross-validation.json](evidence/szse-recovery-2026-12-18/cross-validation.json)，可追溯到该工作流 artifact。
+
+当前执行环境的正常出网使用平台已有代理配置，GitHub Runner 的路径可能不同。
+诊断额外提供一次相同 URL 的 IPv4 curl 对照：仅 Node 连接失败时运行，最多 15 秒，无重试，
+保留证书验证、不跟随重定向；HTTP 403/429 不触发额外请求。此对照只输出证据，不自动切换生产传输。
+
+云端直接访问不通时，可用已验证可达的环境执行显式日期发布，提交归档后由云端正常 update/reconcile 消费。
+这恢复的是「官方文件独立校验 + Tushare 日常兜底」；持续每日恢复仍需让可达采集环境按日运行发布命令。
