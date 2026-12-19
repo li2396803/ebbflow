@@ -21,7 +21,9 @@ function store() {
 function upstream(url, init) {
   assert.equal(init.redirect, "manual");
   assert.equal(init.headers.Authorization, undefined);
-  if (url.includes("sse.com.cn")) return Response.json({ pageHelp: { total: 0 }, result: [] });
+  if (url.includes("sse.com.cn")) return Response.json({
+    pageHelp: { total: 0, pageSize: 5, pageNo: 1, pageCount: 0 }, result: [],
+  });
   if (url.includes("SHOWTYPE=xlsx")) return new Response(fixture("szse-history-2026-12-17.xlsx"), {
     headers: { "Content-Type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" } });
   if (url.includes("scsj_fund_jjgm")) return new Response(fixture("szse-history-2026-12-17.metadata.json"));
@@ -44,7 +46,7 @@ test("follow Friday into weekend and next session, never query Sunday or holiday
 test("KV retains a validated headline separately from the workbook, with idempotent slots", async () => {
   const kv = store();
   const row = await run(sample, kv, upstream, () => sample + 300);
-  assert.equal(row.sse.state, "absent");
+  assert.equal(row.ssePage.state, "absent");
   assert.equal(row.szse.count, 784);
   assert.equal(row.szse.checked, 20);
   assert.equal(row.list.code, "http");
@@ -76,7 +78,7 @@ test("refusal blocks both Shenzhen endpoints, not Shanghai or publication checks
     const r = await run(t, kv, denied, () => t);
     assert.equal(r.szse.state, delta ? "cooldown" : "error");
     assert.ok(!r.attachment);
-    assert.equal(r.sse.state, "absent");
+    assert.equal(r.ssePage.state, "absent");
     assert.equal(r.gh.state, "seen");
   }
   assert.equal(calls, 1);
@@ -84,29 +86,29 @@ test("refusal blocks both Shenzhen endpoints, not Shanghai or publication checks
 
 test("bad responses never imply absence or a site's official coverage", async () => {
   const row = await run(sample, store(), () => new Response("<html>blocked"), () => sample);
-  for (const k of ["sse","szse","list","cf","gh"]) assert.equal(row[k].state, "error");
+  for (const k of ["ssePage","szse","list","cf","gh"]) assert.equal(row[k].state, "error");
   assert.throws(() => site({ ...manifest, lastTradeDate: "2026-12-18" }, target, sample));
   const stale = { ...manifest, sourceCoverage: { ...manifest.sourceCoverage, date: "2026-12-16" } };
   assert.equal(site(stale, target, sample).sse, undefined);
 });
 
-test("slow download gets a separate first-page time without ever upgrading it to a full report", async () => {
+test("Cloudflare times the Shanghai first page and never downloads the full report", async () => {
   const kv = store();
-  const slow = (url, options) => {
-    if (url.includes("pageSize=2000")) throw new DOMException("slow", "TimeoutError");
+  let full = 0;
+  const page = (url, options) => {
+    if (url.includes("pageSize=2000")) full++;
     if (url.includes("pageSize=5")) return Response.json({
-      result: Array.from({ length: 5 }, (_, i) => ({ SEC_CODE: 510001 + i, STAT_DATE: target, TOT_VOL: "123.45" })),
+      result: Array.from({ length: 5 }, (_, i) => ({ SEC_CODE: 510001 + i,
+        STAT_DATE: target, TOT_VOL: "123.45" })),
       pageHelp: { total: 946, pageSize: 5, pageNo: 1, pageCount: 190 },
     });
     return upstream(url,options);
   };
-  const first = await run(sample, kv, slow, () => sample);
-  assert.equal(first.sse.code, "timeout");
-  assert.equal(first.ssePage, undefined);
-  const next = await run(sample + 300000, kv, slow, () => sample + 300000);
-  assert.equal(next.ssePage.checked, 5);
-  assert.equal(next.ssePage.count, 946);
-  assert.equal(next.sse.state, "error");
+  const first = await run(sample, kv, page, () => sample);
+  assert.equal(first.ssePage.checked, 5);
+  assert.equal(first.ssePage.count, 946);
+  assert.equal(first.sse, undefined);
+  assert.equal(full, 0);
 });
 
 test("cap exchange requests, preserve site samples, and shorten the interval after a tiny ZIP", async () => {
@@ -123,6 +125,17 @@ test("cap exchange requests, preserve site samples, and shorten the interval aft
   const control = kv.values.get("control");
   control.recent = Array(30).fill(sample);
   const last = await run(sample + 900000, kv, tiny, () => sample + 900000);
-  assert.equal(last.sse.code, "budget");
+  assert.equal(last.ssePage.code, "budget");
   assert.equal(last.cf.state, "seen");
+});
+
+test("complete Shenzhen workbooks are retained once plus three morning checkpoints", async () => {
+  const kv = store();
+  const first = await run(sample, kv, upstream, () => sample);
+  assert.equal(first.attachment.state, "captured");
+  const ordinary = await run(sample + 30 * 60000, kv, upstream, () => sample + 30 * 60000);
+  assert.equal(ordinary.attachment, undefined);
+  const six = time("18 06:00");
+  const morning = await run(six, kv, upstream, () => six);
+  assert.equal(morning.attachment.state, "captured");
 });

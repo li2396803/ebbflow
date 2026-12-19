@@ -147,7 +147,7 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
     state.seen = {};
     state.lastBook = 0;
     state.partial = false;
-    state.slow = false;
+    state.bookCaptured = false;
   }
   const row = { target, scheduled: iso(scheduledTime), at: iso(now) };
   state.recent = (state.recent || []).filter(t => t > scheduledTime - 60 * minute);
@@ -168,28 +168,26 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
   const due = kind => !state.seen[kind] || m % (morning ? 15 : 30) === 0;
   await Promise.all([
     (async () => {
-      if (!due("sse")) return;
-      // On a slow full download only, use the next slot to time the first page.
-      // This is a distinct observation and never counts as a verified full report.
-      if (state.slow && !state.seen.ssePage && !state.seen.sse) {
-        row.ssePage = await checks("ssePage");
-        if (row.ssePage.state !== "seen") return;
-      }
-      row.sse = await checks("sse");
-      state.slow = ["network","timeout"].includes(row.sse.code);
+      // Cloudflare Free has a 10 ms CPU budget. Timing five rows plus the
+      // exchange-declared total is enough here. The independent GitHub runner
+      // validates all Shanghai rows and keeps its result under `sse`.
+      if (due("ssePage")) row.ssePage = await checks("ssePage");
     })(),
     (async () => {
-      // A tiny ZIP often contains just a header. Size only affects the next
-      // sample interval, never the classification of an attachment.
+      // Retain the first Shenzhen workbook plus three morning checkpoints.
+      // A tiny ZIP often contains just a header, so retry it after ten minutes.
+      // Size only affects the next sample interval, never its classification.
       const retryBook = state.partial && scheduledTime - state.lastBook >= 10 * minute;
       if (due("szse") || retryBook) {
         const { pairs, ...page } = await checks("szse");
         row.szse = page;
-        if (page.state === "seen" && (retryBook || scheduledTime - state.lastBook >= 30 * minute)) {
+        const morningBook = morning && [360, 540, 660].includes(m);
+        if (page.state === "seen" && (retryBook || !state.bookCaptured || morningBook)) {
           state.lastBook = scheduledTime;
           const { base64: payload, ...info } = await checks("book");
           row.attachment = info;
           state.partial = !payload || info.size < 10000;
+          if (payload && !state.partial) state.bookCaptured = true;
           if (payload) {
             info.key = "book/" + target + "/" + row.scheduled;
             await kv.put(info.key, JSON.stringify({ target, start: info.start, at: info.at,
