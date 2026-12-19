@@ -1,1 +1,1 @@
-{"through":"2026-12-18","navDays":2,"requireEveningCoverage":true,"reason":"两所 12 月 18 日份额已可查询，复核沪市正式份额、双站数据及两市净值覆盖后尝试提前同步，深市晚间参考数据不写入正式库"}
+{"through":"2026-12-18","navDays":2,"requireEveningCoverage":true,"reason":"12 月 19 日 11:30 复查：已独立验证 12 月 18 日深交所正式工作簿，启用现有校验进行一次定向补跑。"}
