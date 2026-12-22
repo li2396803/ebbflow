@@ -18,7 +18,7 @@ import path from "node:path";
 import { openDb, dbStats, axisDiagnostics, dayCoverage } from "../lib/db.mjs";
 import { loadShares as loadSharesRaw } from "../lib/invariants.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
-import { loadShares, loadSeries, officialCountsFromShares, resolveMarketModes, numericChecks, suspiciousJumps, BAND , detectUnitOutliers, filterIsolated} from "../lib/invariants.mjs";
+import { loadShares, loadSeries, officialCountsFromShares, resolveMarketModes, matchesShareMode, numericChecks, suspiciousJumps, BAND, detectUnitOutliers, filterIsolated } from "../lib/invariants.mjs";
 import { projectRoot, readJsonFile } from "../lib/cli.mjs";
 
 const ROOT = projectRoot(import.meta.url);
@@ -103,7 +103,7 @@ function checkDb() {
     const dates = ax.dates;
     const shares = filterIsolated(loadShares(db, dates), dates);
     const official = officialCountsFromShares(shares);
-    const modes = resolveMarketModes({ dates, official });
+    const modes = resolveMarketModes({ dates, official, db });
     const UL = loadUniverse({ taxonomy: "legacy" });
     for (const [label, U, table] of [
       ["legacy", UL, "series"],
@@ -190,12 +190,7 @@ function checkDb() {
           const modePrev = modes.get(prevD) ?? { sh: "all", sz: "all" };
           const pick = (m, code, mo) => {
             const r = m?.get(code);
-            if (!r) return null;
-            const isSh = /^[56]/.test(code);
-            const officialRow = isSh ? r.src === "sse" : r.src === "szse";
-            const useOfficial = isSh ? mo.sh === "official" : mo.sz === "official";
-            if (useOfficial && !officialRow) return null;
-            return r;
+            return matchesShareMode(code, r, mo) ? r : null;
           };
           let expScale = 0;
           let scaleHit = 0;

@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { seedFunds, seedNavRows, mkUniverse, readSeries } from "./helpers.mjs";
 import { openDb, putShares, markDaySource, shareRows, daySources, axisDiagnostics, metaGet } from "../lib/db.mjs";
 import { recoverSzseOfficial, writeVerifiedSzseFeed, fetchVerifiedSzseReport } from "../lib/szse-recovery.mjs";
 
@@ -323,4 +325,95 @@ test("metadata reflects actual latest-day sources and never labels an empty cach
     date, shares: { sse: 1, szse: 105, ts: 0 }, navRows: 1, szseVerifiedAt: feed(date).fetchedAt,
   });
   assert.deepEqual(buildMeta(db, { dates: [date, dates[1]] }).sources, []);
+}));
+
+// 仅复用 12/17 交易所名单，测试份额与净值均为合成值，不沿用历史数值。
+const lastDay = "2026-12-21";
+const lastCode = "159895";
+const codes = Object.keys(JSON.parse(readFileSync(new URL("../data/szse/2026-12-17.json", import.meta.url))).shares);
+const full = Object.fromEntries(codes.map(code => [code, 10000]));
+const official = Object.fromEntries(Object.entries(full).filter(([code]) => code !== lastCode));
+const clock = { wallNow: () => Date.parse("2026-12-22T04:00:00Z") };
+const observed = (values = official) => ({
+  ...feed(lastDay, values), fetchedAt: "2026-12-22T01:01:00Z", sourceUnit: "shares",
+  rawSha256: "a".repeat(64), expectedCount: Object.keys(values).length, countEvidence: "official-json",
+});
+
+test("12/21 整表逐只核实后，双口径保留最后运作日 TS，官方修订优先", withDb(async db => {
+  const { recomputeAll } = await import("../lib/pipeline.mjs");
+  const { buildMeta } = await import("../lib/payloads.mjs");
+  const { readMarketDays } = await import("../lib/market.mjs");
+  const { matchesShareMode, resolveMarketModes } = await import("../lib/invariants.mjs");
+  seedFunds(db, codes);
+  seedNavRows(db, lastDay, codes.map(code => [code, 1]));
+  putShares(db, lastDay, { ...full, [lastCode]: 20000 });
+  putShares(db, lastDay, { "510300": { wan: 200, src: "sse" } });
+  markDaySource(db, lastDay, "sse");
+  markDaySource(db, lastDay, "ts");
+  const ds = [lastDay];
+  const mode = () => resolveMarketModes({ db, dates: ds, official: new Map([[lastDay, { sh: 1, sz: 783 }]]) }).get(lastDay);
+  const ts = { src: "ts", wan: 20000 };
+  assert.equal(matchesShareMode(lastCode, ts, mode()), false);
+  let floor;
+  const r = await recoverSzseOfficial(db, {
+    todayDate: "2026-12-22", beforeMorning: false, ...clock,
+    fetchReport: async (date, opts) => {
+      floor = opts.minCount;
+      return fetchVerifiedSzseReport(date, { ...opts, relay: null,
+        fetchMetadata: async () => ({ date, recordCount: 783, unit: "wan_shares",
+          rows: [{ size_date: date, fund_code: Object.keys(official)[0], current_size: "10000.00" }] }),
+        fetchReport: async () => ({ ...observed(), countEvidence: undefined }),
+      });
+    },
+  });
+  assert.equal(floor, 783);
+  assert.deepEqual(r.applied, ds);
+  assert.equal(r.attempts[0].retainedTs, lastCode);
+  const meta = () => buildMeta(db, { dates: ds }).sourceCoverage;
+  assert.deepEqual(meta().shares, { sse: 1, szse: 783, ts: 1 });
+  assert.deepEqual(meta().szseRetainedTs, [lastCode]);
+  assert.equal(matchesShareMode(lastCode, ts, mode()), true);
+  assert.equal(matchesShareMode("159999", ts, mode()), false);
+  const universe = mkUniverse({ 测试: { codes: [lastCode, Object.keys(official)[0]] } });
+  for (const legacy of [true, false]) {
+    recomputeAll(db, { dates: ds, universe, legacy });
+    const row = readSeries(db, legacy ? "series" : "series_v2").get("测试|" + lastDay);
+    assert.equal(row.scale, 3);
+    assert.equal(row.coverage, 1);
+  }
+  assert.equal(readMarketDays(db).get(lastDay).SZ.scale, 785);
+  assert.equal(writeVerifiedSzseFeed(db, lastDay, observed(full), clock).written, 784);
+  assert.equal(meta().szseRetainedTs, undefined);
+  assert.equal(matchesShareMode(lastCode, ts, mode()), false);
+  assert.equal(writeVerifiedSzseFeed(db, lastDay, observed(), clock).code, "LOW_COVERAGE");
+}));
+
+test("不放行名单错位、缺证、错日、额外缺行、早报或无效留存行", withDb(async db => {
+  const write = (report, opts) => writeVerifiedSzseFeed(db, report.date, report, { ...clock, ...opts });
+  const other = Object.keys(official)[0];
+  const partial = { ...official };
+  delete partial[other];
+  putShares(db, lastDay, full);
+  assert.equal(write(observed()).code, "LOW_COVERAGE");
+  markDaySource(db, lastDay, "ts");
+  const before = shareRows(db, lastDay);
+  for (const report of [observed(partial), observed({ ...partial, [lastCode]: 10000 }),
+    observed({ ...partial, "199999": 10000 }), observed({ ...official, "199999": 10000 }),
+    { ...observed(), countEvidence: "caller" }, { ...observed(), expectedCount: 784 },
+    { ...observed(), rawSha256: null }, { ...observed(), sourceUnit: "wan_shares" }]) {
+    assert.equal(write(report).code, "LOW_COVERAGE");
+  }
+  assert.equal(write(observed(), { minCount: 784 }).code, "LOW_COVERAGE");
+  assert.equal(write({ ...observed(), fetchedAt: "2026-12-22T00:59:00Z" }).code, "PENDING_PUBLICATION");
+  assert.deepEqual(shareRows(db, lastDay), before);
+  assert.equal(daySources(db, lastDay).szse, false);
+  assert.equal(metaGet(db, "szse.verified:" + lastDay, null), null);
+  putShares(db, "2026-12-18", full);
+  markDaySource(db, "2026-12-18", "ts");
+  assert.equal(write({ ...observed(), date: "2026-12-18" }).code, "LOW_COVERAGE");
+  putShares(db, lastDay, { [lastCode]: 0 });
+  assert.equal(write(observed()).code, "LOW_COVERAGE");
+  putShares(db, lastDay, { [lastCode]: 20000 });
+  db.prepare("UPDATE share SET code='199999' WHERE code=? AND date=?").run(other, lastDay);
+  assert.equal(write(observed({ ...partial, "199999": 10000 })).code, "LOW_COVERAGE");
 }));
