@@ -389,7 +389,7 @@ async function reconcileDb(db, args, fetchShares) {
   let jumpsInfo = null;
   try {
     const sharesByDate = loadShares(db, dates);
-    const modes = resolveMarketModes({ dates, official: officialCountsFromShares(sharesByDate) });
+    const modes = resolveMarketModes({ dates, official: officialCountsFromShares(sharesByDate), db });
     const jumps = suspiciousJumps(db, { universe: { SUB: SUB_SCOPE }, table: "series", thresholdPct: 30, dates, modes, sharesByDate });
     jumpsInfo = {
       generatedAt: new Date().toISOString(),
