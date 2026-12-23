@@ -1,7 +1,7 @@
 # 每交易日自动更新数据：深交所快照 + 上交所近 N 日 + Tushare 当日 → 重算序列 → 重建 site/
 #
 # 触发：
-#   · schedule           工作日 UTC 15:17（北京时间 23:17）+ 周一至周六 UTC 01:07 有条件早班、02:17 常规补齐（北京 09:07、10:17）
+#   · schedule           工作日 UTC 15:17/15:47（北京时间 23:17 预取/23:47 就绪快更）+ 周一至周六 UTC 01:07、02:17（北京 09:07、10:17）
 #   · workflow_dispatch  手动，可选 lookback（上交所回溯天数）
 #
 # 产物：site/ 静态站点，site/data/*.json 随 Pages 产物发布，不提交回仓库；
@@ -23,6 +23,7 @@ on:
     # 更新幂等，多跑只会覆盖同样的值，不会重复计数。
     - cron: "7 1 * * 1-6"   # 未启用外部调度时，09:07 检查两市，最迟 10:07，条件不明即跳过
     - cron: "17 15 * * 1-5"  # 周一~周五 23:17（北京）：晚间预取，避开整点
+    - cron: "47 15 * * 1-5"  # 周一~周五 23:47（北京）：两市官方整表均就绪且热缓存/预算通过才快更
     - cron: "17 2 * * 1-6"   # 周一~周六 10:17（北京）：源数据通常已齐，避开 GitHub Actions 整点拥堵
   workflow_dispatch:
     inputs:
@@ -53,9 +54,7 @@ jobs:
     name: 检查补偿时段和运行状态
     if: >-
       inputs.watchdog_slot ||
-      (github.event_name == 'schedule' &&
-       (github.event.schedule == '7 1 * * 1-6' || github.event.schedule == '17 2 * * 1-6' ||
-        vars.EBBFLOW_WATCHDOG_ENABLED == 'true'))
+      github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     permissions:
@@ -109,7 +108,7 @@ jobs:
     if: >-
       (!cancelled()) &&
       ((needs.preflight.result == 'success' && needs.preflight.outputs.run == 'true') ||
-       (github.event.schedule != '7 1 * * 1-6' &&
+       (github.event.schedule != '7 1 * * 1-6' && github.event.schedule != '47 15 * * 1-5' &&
         (needs.preflight.result == 'skipped' ||
          (github.event_name == 'schedule' && needs.preflight.result == 'failure'))))
     name: 抓数 → 重算 → 构站 → 提交

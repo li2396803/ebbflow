@@ -2,24 +2,30 @@
 import fs from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { inspect, slotFor, coveredByWatchdog, inWindow, repo, nativeEarly } from "./policy.mjs";
+import { inspect, slotFor, coveredByWatchdog, inWindow, repo, nativeEarly, nativeReady } from "./policy.mjs";
 import { exchangesReady } from "./exchange.mjs";
 
 const skip = reason => ({ run: false, reason });
 const validEarly = env => env.ENABLED !== "true" && env.GITHUB_REPOSITORY === repo &&
   env.GITHUB_REF === "refs/heads/master" && env.GITHUB_EVENT_NAME === "schedule" &&
   env.SCHEDULE === nativeEarly && env.GITHUB_RUN_ATTEMPT === "1" && /^\d+$/.test(env.GITHUB_RUN_ID);
+const validReady = env => env.GITHUB_REPOSITORY === repo && env.GITHUB_REF === "refs/heads/master" &&
+  env.GITHUB_EVENT_NAME === "schedule" && env.SCHEDULE === nativeReady &&
+  env.GITHUB_RUN_ATTEMPT === "1" && /^\d+$/.test(env.GITHUB_RUN_ID);
 
 export async function check(env, now = Date.now(), request = fetch) {
-  if (env.SCHEDULE === nativeEarly) {
-    if (!validEarly(env) || env.WATCHDOG_SLOT || !env.GH_TOKEN) return skip("native-early-disabled");
+  if (env.SCHEDULE === nativeEarly || env.SCHEDULE === nativeReady) {
+    const early = env.SCHEDULE === nativeEarly;
+    if (!(early ? validEarly(env) : validReady(env)) || env.WATCHDOG_SLOT || !env.GH_TOKEN) {
+      return skip(early ? "native-early-disabled" : "native-ready-disabled");
+    }
     try {
-      const slot = slotFor(now, "early");
+      const slot = slotFor(now, early ? "early" : "pm");
       if (!inWindow(slot, now)) return skip("expired-slot");
-      const state = await inspect(slot, now, env.GH_TOKEN, request, env.GITHUB_RUN_ID, true);
+      const state = await inspect(slot, now, env.GH_TOKEN, request, env.GITHUB_RUN_ID, early ? "early" : "ready");
       if (state.reason !== "eligible") return skip(state.reason);
       if (state.runsToday >= 2) return skip("insufficient-budget");
-      // 仅发出精确缓存键。第二步核对本地数据库与交易所之后才能置 run=true。
+      // 仅发出精确缓存键。第二步核对本地数据库与两市官方来源之后才能置 run=true。
       return { ...state, run: false, early_slot: slot.key, reason: "verify-early-cache" };
     } catch {
       return skip("native-early-unconfirmed");
@@ -79,14 +85,15 @@ export function checkCache(env, now = Date.now(), file = "data/etf.db") {
 
 // 原生早班遇缓存缺失、时间不明、超预算、上游拒绝或接口异常都正常跳过。
 export async function confirmEarly(env, clock = Date.now, request = fetch, file = "data/etf.db") {
-  if (!validEarly(env)) return skip("native-early-disabled");
+  const early = env.SCHEDULE === nativeEarly;
+  if (!(early ? validEarly(env) : validReady(env))) return skip(early ? "native-early-disabled" : "native-ready-disabled");
   try {
-    const now = clock(), slot = slotFor(now, "early");
+    const now = clock(), slot = slotFor(now, early ? "early" : "pm");
     if (slot.key !== env.WATCHDOG_SLOT) return skip("invalid-slot");
     checkCache(env, now, file);
     if (!await exchangesReady(slot.target, now, request)) return skip("exchange-pending");
     if (!inWindow(slot, clock())) return skip("expired-slot");
-    return { run: true, reason: "native-early-ready" };
+    return { run: true, reason: early ? "native-early-ready" : "native-evening-ready" };
   } catch {
     return skip("native-early-unconfirmed");
   }

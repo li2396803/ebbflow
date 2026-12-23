@@ -3,7 +3,9 @@ import { trading, previous, validDate } from "./calendar.mjs";
 
 export const repo = "li2396803/ebbflow";
 export const nativeEarly = "7 1 * * 1-6";
+export const nativeReady = "47 15 * * 1-5";
 const isNativeEarly = run => run.event === "schedule" && run.display_title === "Data update · " + nativeEarly;
+const isNativeReady = run => run.event === "schedule" && run.display_title === "Data update · " + nativeReady;
 const api = "https://api.github.com/repos/" + repo + "/actions/";
 const workflow = api + "workflows/update.yml/";
 const pages = "https://li2396803.github.io/ebbflow/data/";
@@ -84,13 +86,14 @@ async function publication(now, run, token, request) {
   return m;
 }
 
-export async function inspect(slot, now, token, request = fetch, ownId = null, scheduledEarly = false) {
+export async function inspect(slot, now, token, request = fetch, ownId = null, scheduled = null) {
   if (!inWindow(slot, now)) throw Error("expired-slot");
   const all = await history(now, token, request);
   if (ownId && !all.some(r => String(r.id) === ownId && r.head_branch === "master" &&
       r.status === "in_progress" && r.run_attempt === 1 &&
-      (scheduledEarly ? slot.early && isNativeEarly(r) && inWindow(slot, r.created) :
-        r.event === "workflow_dispatch"))) throw Error("unknown-current-run");
+      (scheduled === "early" ? slot.early && isNativeEarly(r) && inWindow(slot, r.created) :
+       scheduled === "ready" ? !slot.am && isNativeReady(r) && inWindow(slot, r.created) :
+       r.event === "workflow_dispatch"))) throw Error("unknown-current-run");
   const others = all.filter(r => String(r.id) !== ownId);
   if (others.some(r => r.status !== "completed")) return { reason: "active-run" };
   const runs = others.filter(r => r.head_branch === "master");
@@ -156,7 +159,7 @@ export async function coveredByWatchdog(slot, now, token, request = fetch, exter
   const early = slot.am ? slotFor(slot.start, "early") : null;
   const matches = (r, s) => s && inWindow(s, r.created) && (
     (external && r.event === "workflow_dispatch" && r.display_title === "Data update · watchdog " + s.key) ||
-    (s.early && isNativeEarly(r)));
+    (s.early && isNativeEarly(r)) || (!s.am && isNativeReady(r)));
   const run = runs.find(r => r.head_branch === "master" && r.run_attempt === 1 &&
     r.status === "completed" && r.conclusion === "success" && (matches(r, slot) || matches(r, early)));
   if (!run) return false;
