@@ -7,19 +7,22 @@ const xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 const ua = "Ebbflow-exchange-monitor/1.0 (+https://github.com/li2396803/ebbflow)";
 const empty = status => new Response(null, { status, headers: { "Cache-Control": "no-store" } });
 
-function allowed(date, now) {
+function allowed(date, now, internal = false) {
   if (!validDate(date)) return false;
   const age = now - Date.parse(date);
-  // 数据日后一天北京时间 09:00 起，到数据日后第 14 天北京时间 23:59 止。
-  if (age < 25 * 60 * minute || age + 8 * 60 * minute >= 15 * 24 * 60 * minute) return false;
+  // 公开中转仍只接受数据日后一天北京时间 09:00 起的正式补齐。
+  // 内部就绪探针可从交易日 15:00 起检查当日官方文件，但不会转发沪市原文，
+  // 且每个来源仍受 Durable Object 的缓存、预算与拒绝冷却保护。
+  const earliest = internal ? 7 * 60 * minute : 25 * 60 * minute;
+  if (age < earliest || age + 8 * 60 * minute >= 15 * 24 * 60 * minute) return false;
   try { return trading(date); } catch { return false; }
 }
 
 function parsePath(path, now, internal = false) {
   const match = /^\/v1\/szse\/(\d{4}-\d\d-\d\d)\/(metadata\.json|report\.xlsx)$/.exec(path);
-  if (match && allowed(match[1], now)) return { date: match[1], kind: match[2] };
+  if (match && allowed(match[1], now, internal)) return { date: match[1], kind: match[2] };
   const probe = internal && /^\/sse\/(\d{4}-\d\d-\d\d)$/.exec(path);
-  if (probe && allowed(probe[1], now)) return { date: probe[1], kind: "sse" };
+  if (probe && allowed(probe[1], now, true)) return { date: probe[1], kind: "sse" };
   return null;
 }
 

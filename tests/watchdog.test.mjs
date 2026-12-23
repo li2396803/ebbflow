@@ -229,7 +229,8 @@ test("工作流保留手动入口、串行锁和原有限额，补偿检查位�
     'TUSHARE_MAX_CALLS_PER_RUN: "4200"', 'TUSHARE_DAILY_BUDGET: "6000"', 'TUSHARE_RPM: "150"',
     "cache-matched-key", "workflow_dispatch:", "needs.update.result == 'success'"]) assert.ok(workflow.includes(key));
   assert.ok(workflow.indexOf("preflight.mjs cache") > 0 && workflow.indexOf("preflight.mjs cache") < workflow.indexOf("await update("));
-  for (const key of ['DISPATCH_ENABLED = "false"', "47 2 * * MON-SAT", "47 15 * * MON-FRI"]) assert.ok(cfg.includes(key));
+  for (const key of ['DISPATCH_ENABLED = "true"', 'EARLY_ENABLED = "true"',
+    "47 2 * * MON-SAT", "47 15 * * MON-FRI"]) assert.ok(cfg.includes(key));
 });
 
 const earlyTime = Date.parse("2026-12-18T01:07:00Z");
@@ -257,6 +258,37 @@ function upstreamFixture(modify = () => {}) {
   };
   return { calls, upstream };
 }
+
+function eveningUpstreamFixture(modify = () => {}) {
+  const target = "2026-12-18";
+  const calls = [];
+  const eveningRows = rows.map(row => ({ ...row, STAT_DATE: target }));
+  const eveningMetadata = metadata.toString().replaceAll(date, target);
+  const upstream = async (url, opts) => {
+    calls.push({ url, opts });
+    const sse = new URL(url).host === "query.sse.com.cn";
+    const binary = new URL(url).searchParams.get("SHOWTYPE") === "xlsx";
+    const reply = modify({ sse, binary, url, opts });
+    if (reply) return reply;
+    if (sse) return Response.json({ result: eveningRows, pageHelp: { total: eveningRows.length } });
+    return binary ? new Response(report, { headers: { "Content-Type": mime } }) : new Response(eveningMetadata);
+  };
+  return { calls, upstream };
+}
+
+test("23:47 仅在沪深当日官方来源均就绪后触发快更", async t => {
+  const f = fixture({ date: "2026-12-17" }), ready = eveningUpstreamFixture();
+  const settings = { ...enabled, SLOTS: registry(t, ready.upstream, () => evening) };
+  assert.equal(await tick(evening, settings, evening, f.request), "dispatched");
+  assert.deepEqual(f.sent, [{ ref: "master", inputs: { lookback: "15", watchdog_slot: "2026-12-18:pm" } }]);
+  assert.equal(ready.calls.length, 3);
+
+  const blocked = fixture({ date: "2026-12-17" });
+  const denied = eveningUpstreamFixture(({ sse }) => sse && new Response(null, { status: 403 }));
+  const deniedSettings = { ...enabled, SLOTS: registry(t, denied.upstream, () => evening) };
+  assert.equal(await tick(evening, deniedSettings, evening, blocked.request), "exchange-pending");
+  assert.equal(blocked.sent.length, 0);
+});
 
 test("允许同库 Pages 重建，仍拒绝更新时间不属于实际运行及未来构站", async () => {
   const last = { at: "2026-12-18T00:35:00Z" };

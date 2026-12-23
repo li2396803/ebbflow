@@ -5,8 +5,8 @@ workers_dev = false
 preview_urls = false
 
 [vars]
-DISPATCH_ENABLED = "false"
-EARLY_ENABLED = "false"
+DISPATCH_ENABLED = "true"
+EARLY_ENABLED = "true"
 MONITOR_ENABLED = "true"
 
 [triggers]

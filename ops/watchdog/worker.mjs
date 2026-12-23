@@ -80,7 +80,10 @@ export async function tick(scheduledTime, env, now = Date.now(), request = fetch
   const { reason, runsToday } = await inspect(slot, now, env.GITHUB_TOKEN, request);
   if (reason !== "eligible") return reason;
   if (runsToday >= 2) return "insufficient-budget";
-  if (early) {
+  if (env.DISPATCH_ENABLED !== "true") return "would-dispatch";
+  // 09:07 提前补齐与 23:47 当日晚间快更都必须先看到两市官方来源。
+  // 10:47 仍是既有补偿路径，不把一次探针不可达升级为阻断。
+  if (early || !slot.am) {
     if (!env.SLOTS) throw Error("missing-binding");
     const probe = env.SLOTS.get(env.SLOTS.idFromName("ebbflow"));
     for (const path of ["/sse/" + slot.target, "/v1/szse/" + slot.target + "/metadata.json",
@@ -90,7 +93,6 @@ export async function tick(scheduledTime, env, now = Date.now(), request = fetch
       if (response.status !== 200) return "exchange-pending";
     }
   }
-  if (env.DISPATCH_ENABLED !== "true") return "would-dispatch";
   if (!env.GITHUB_TOKEN?.trim() || !env.SLOTS) throw Error("missing-binding");
   const stub = env.SLOTS.get(env.SLOTS.idFromName("ebbflow"));
   const lock = await stub.fetch("https://slots.internal/" + slot.key.replace(/:early$/, ":am"), { method: "POST" });
