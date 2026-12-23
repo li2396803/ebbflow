@@ -364,6 +364,29 @@ test("SZSE list probe reports the dated unit notice separately from the report d
   assert.equal(plain.reportDate, "2026-12-18");
   assert.equal(plain.shares, undefined);
 });
+test("SZSE list accepts the exact short dated share heading as one-page metadata", async () => {
+  let calls = 0;
+  const short = "当前规模(万份)(2026-12-17)";
+  const actual = await fetchSzseSnapshotMetadata({ fetchImpl: async () => {
+    calls++;
+    return page([snapshotRow(), snapshotRow("158000")], {
+      cols: { dqgm: short }, pagecount: 2, recordcount: 3,
+    }, true);
+  } });
+  assert.equal(calls, 1);
+  assert.equal(actual.sizeDate, DATE);
+  assert.equal(actual.reportDate, "2026-12-18");
+  assert.equal(actual.recordCount, 3);
+  assert.equal(actual.shares, undefined);
+  for (const [dqgm, code] of [
+    [short.replace("万份", "万元"), "UNIT_MISMATCH"],
+    [short + "元", "UNIT_MISMATCH"],
+    [short.replace("12-17", "02-29"), "INVALID_DATE"],
+  ]) {
+    await assert.rejects(fetchSzseSnapshotMetadata({ fetchImpl: async () =>
+      page([snapshotRow()], { cols: { dqgm } }, true) }), { code });
+  }
+});
 test("SZSE list rejects altered units, ambiguous notes, wrong dates and mid-download date changes", async () => {
   for (const dqgm of [notice.replace("万份", "万元"), notice + "元", notice.replace("12-17","02-29")]) {
     await assert.rejects(fetchSzseSnapshotMetadata({ fetchImpl: async () => page([snapshotRow()], { cols: { dqgm } }, true) }),
