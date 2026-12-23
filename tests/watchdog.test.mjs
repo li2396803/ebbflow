@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { previous, trading } from "../ops/watchdog/calendar.mjs";
-import { slotFor } from "../ops/watchdog/policy.mjs";
+import { slotFor, nativeReady } from "../ops/watchdog/policy.mjs";
 import { check, checkCache, confirmEarly } from "../ops/watchdog/preflight.mjs";
 import { Slots, tick } from "../ops/watchdog/worker.mjs";
 import { serve, exchange, exchangesReady } from "../ops/watchdog/exchange.mjs";
@@ -229,7 +229,7 @@ test("工作流保留手动入口、串行锁和原有限额，补偿检查位�
     'TUSHARE_MAX_CALLS_PER_RUN: "4200"', 'TUSHARE_DAILY_BUDGET: "6000"', 'TUSHARE_RPM: "150"',
     "cache-matched-key", "workflow_dispatch:", "needs.update.result == 'success'"]) assert.ok(workflow.includes(key));
   assert.ok(workflow.indexOf("preflight.mjs cache") > 0 && workflow.indexOf("preflight.mjs cache") < workflow.indexOf("await update("));
-  for (const key of ['DISPATCH_ENABLED = "true"', 'EARLY_ENABLED = "true"',
+  for (const key of ['DISPATCH_ENABLED = "false"', 'EARLY_ENABLED = "true"',
     "47 2 * * MON-SAT", "47 15 * * MON-FRI"]) assert.ok(cfg.includes(key));
 });
 
@@ -543,15 +543,45 @@ test("原生预检空跑不会阻止 09:27 外部补偿，也不会挤掉 23:47 
   assert.equal(await tick(evening, {}, evening, fixture({ ...options, skipped: false }).request), "insufficient-budget");
 });
 
-test("09:07 的预检失败或跳过不得回落到完整抓取，10:17 和 23:17 仍保留", () => {
+test("09:07 与 23:47 的就绪预检失败不得回落到完整抓取，10:17 和 23:17 仍保留", () => {
   const workflow = readFileSync(new URL("../.github/workflows/update.yml", import.meta.url), "utf8");
   const guard = workflow.slice(workflow.indexOf("\n  update:\n"), workflow.indexOf("    name: 抓数"));
   assert.ok(guard.includes("github.event.schedule != '7 1 * * 1-6'"));
+  assert.ok(guard.includes("github.event.schedule != '47 15 * * 1-5'"));
   assert.ok(guard.includes("needs.preflight.result == 'failure'"));
   assert.ok(workflow.includes('cron: "7 1 * * 1-6"'));
+  assert.ok(workflow.includes('cron: "47 15 * * 1-5"'));
   assert.ok(workflow.includes("steps.native_early.outputs.run || steps.guard.outputs.run"));
   assert.ok(workflow.includes("inputs.watchdog_slot || needs.preflight.outputs.early_slot"));
   assert.ok(workflow.indexOf("ops/watchdog/preflight.mjs early") < workflow.indexOf("\n  update:\n"));
+});
+
+test("23:47 原生就绪任务复核当前身份、热缓存、预算和两市官方整表", async t => {
+  const current = { ...instance, event: "schedule", display_title: "Data update · " + nativeReady,
+    created_at: "2026-12-18T15:47:00Z", updated_at: "2026-12-18T15:47:00Z" };
+  const readyEnv = { ...native, ENABLED: "", SCHEDULE: nativeReady, GITHUB_RUN_ID: "100" };
+  const f = fixture({ date: "2026-12-17", runs: [current, base] });
+  const state = await check(readyEnv, evening, f.request);
+  assert.equal(state.run, false);
+  assert.equal(state.early_slot, "2026-12-18:pm");
+  assert.equal(state.reason, "verify-early-cache");
+
+  const dir = mkdtempSync(join(tmpdir(), "ebbflow-ready-")), file = join(dir, "test.db");
+  const db = new DatabaseSync(file);
+  t.after(() => { db.close(); rmSync(dir, { recursive: true }); });
+  db.exec("CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT)");
+  const put = (k, v) => db.prepare("INSERT INTO meta VALUES (?,?)").run(k, JSON.stringify(v));
+  put("updatedAt", state.updatedAt);
+  put("historyComplete", "2026-12-12T18:00:00Z");
+  put("ts:calls:2026-12-18", 0);
+  const ctx = { ...readyEnv, WATCHDOG_SLOT: state.early_slot, MATCHED_CACHE: state.key,
+    EXPECTED_CACHE: state.key, EXPECTED_UPDATED: state.updatedAt, RUNS_TODAY: String(state.runsToday) };
+  const ready = eveningUpstreamFixture();
+  assert.deepEqual(await confirmEarly(ctx, () => evening, ready.upstream, file),
+    { run: true, reason: "native-evening-ready" });
+  assert.equal(ready.calls.length, 3);
+  const denied = eveningUpstreamFixture(({ binary }) => binary && new Response(null, { status: 403 }));
+  assert.equal((await confirmEarly(ctx, () => evening, denied.upstream, file)).run, false);
 });
 
 test("原生早班只在深市 JSON 连接重置且无响应时共享原预算重试一次", async () => {

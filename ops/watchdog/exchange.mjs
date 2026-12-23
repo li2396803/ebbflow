@@ -149,7 +149,8 @@ export async function exchange(storage, path, now = Date.now(), request = fetch)
 
 // GitHub 早班只在热缓存与预算已验证后执行，任一端点未就绪即停止。
 export async function exchangesReady(date, now, request = fetch, report = () => {}) {
-  if (!allowed(date, now)) return false;
+  // 仅供受限的内部/Actions 就绪检查；公开中转仍由 serve() 保持 T+1 09:00 边界。
+  if (!allowed(date, now, true)) return false;
   for (const kind of ["sse", "metadata.json", "report.xlsx"]) {
     const { status } = await download(kind, date, request, kind === "metadata.json");
     report(kind, status);
