@@ -94,9 +94,28 @@ test("交易日历覆盖节假日、周末、周六早补与过期拒绝", () =>
   assert.equal(slotFor(Date.parse("2026-12-21T02:47Z"), "am").target, "2026-12-18");
   assert.throws(() => slotFor(Date.parse("2026-12-20T02:47Z"), "am"), /outside/);
   assert.throws(() => slotFor(Date.parse("2026-10-06T15:47Z"), "pm"), /outside/);
-  for (const date of ["2027-01-06", "2026-02-30", "2025-12-31"]) assert.throws(() => trading(date), /calendar/);
+  for (const date of ["2028-01-06", "2026-02-30", "2025-12-31"]) assert.throws(() => trading(date), /calendar/);
   assert.throws(() => trading("2026-01-05", { from: "2026-01-01", through: "2026-01-31", closed: [] }));
 });
+
+test("2027 境内休市及跨年补跑按官方交易日计算", () => {
+  for (const date of ["2027-01-01", "2027-02-05", "2027-06-09", "2027-09-15", "2027-10-09"]) {
+    assert.equal(trading(date), false, date);
+  }
+  for (const date of ["2027-01-04", "2027-03-26", "2027-09-16", "2027-10-08"]) {
+    assert.equal(trading(date), true, date);
+  }
+  for (const date of ["2027-01-01", "2027-01-04"]) {
+    assert.equal(slotFor(Date.parse(date + "T01:07Z"), "early").target, "2026-12-31");
+    assert.equal(slotFor(Date.parse(date + "T02:47Z"), "am").target, "2026-12-31");
+  }
+  assert.throws(() => slotFor(Date.parse("2027-01-01T15:47Z"), "pm"), /outside-slot/);
+  assert.throws(() => slotFor(Date.parse("2028-01-03T01:07Z"), "early"), /calendar-unknown/);
+  assert.equal(previous("2027-02-15"), "2027-02-04");
+  assert.equal(previous("2027-09-16"), "2027-09-14");
+  assert.equal(previous("2027-10-08"), "2027-09-30");
+});
+
 
 test("默认只读、时间漂移、节后漏抓及晚间预取", async () => {
   const f = fixture();
@@ -461,7 +480,7 @@ test("原生 09:07 仅返回热缓存候选，外部开关、错误时段及当�
     assert.equal(skipped.early_slot, undefined);
     assert.equal(skipped.run, false);
   }
-  for (const now of [earlyTime - 1, earlyTime + 3600001, Date.parse("2027-01-04T01:07Z")]) {
+  for (const now of [earlyTime - 1, earlyTime + 3600001, Date.parse("2028-01-04T01:07Z")]) {
     const skipped = await check(earlyEnv, now, current.request);
     assert.equal(skipped.early_slot, undefined);
     assert.equal(skipped.run, false);
