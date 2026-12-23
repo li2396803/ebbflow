@@ -28,7 +28,7 @@ GitHub Actions 在北京时间周一至周六 09:07 增加一次有条件的早�
 
 ## 判定依据与边界
 
-- [交易日历](../ops/watchdog/calendar.mjs) 按[上交所 2026 年休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)维护，当前有效期截至 **2026-12-31**。每年按新公告在 `closed` 补充全部闭区间，再延长 `through`，保留原年以跨年回查。遇临时休市也需同步更新。超出区间或回查不到前交易日时，09:07 和外部补偿都停止，10:17 与 23:17 照常执行。周末调休仍按休市处理。
+- [交易日历](../ops/watchdog/calendar.mjs) 按[上交所 2026 年休市公告](https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml)与[深交所 2027 年境内休市公告](https://www.szse.cn/disclosure/notice/general/t20261223_624535.html)维护，当前有效期截至 **2027-12-31**。每年按新公告在 `closed` 补充全部闭区间，再延长 `through`，保留原年以跨年回查。遇临时休市也需同步更新。超出区间或回查不到前交易日时，09:07、23:47 和外部补偿都停止，10:17 与 23:17 照常执行。周末调休仍按休市处理。
 - `site/data/` 在 Git 中被忽略。读取 Pages 的 [meta.json](https://li2396803.github.io/ebbflow/data/meta.json) 与 [lastrun.json](https://li2396803.github.io/ebbflow/data/lastrun.json)，核对项目、初始化状态、`range.to`、`lastTradeDate`、`updatedAt` 和 `at`。数据库更新时间必须落在实际成功更新任务内。构站时间不能早于数据库更新时间或超出当前时钟容差，允许同库后续独立 Pages 重建。#78 的工件中这两个时间分别为 19:38:05 和 19:39:39 UTC。最新交易日来自现有数据管道，补偿不会放宽入轴标准。
 - 检查最近 72 小时的 `update.yml` 记录，超过 100 条、历史缺失、主分支最近一次失败或近期已结束任务时不发起补偿。额外按五种未完成状态检查各分支更早的排队、运行或等待审批任务。Worker 只读状态，不读取 Tushare 凭据或数据库内容。
 - 同一北京日期和时段，Cloudflare SQLite Durable Object 在 POST 前以唯一键持久占位。即使 GitHub 超时或返回错误，仍保留占位，不自动重发。只向本仓库的 `update.yml` 发送 `ref=master`、`lookback=15` 和 `watchdog_slot=YYYY-MM-DD:early`、`:am` 或 `:pm`。提前探测与 10:47 补偿共用 `:am` 占位。

@@ -110,14 +110,14 @@ test('detect bad hash, offline fallback, oversize, differing releases, missing s
 test('unknown calendar keeps read-only checks with no dispatch or exchange calls and preserves strict dispatch guard', async t => {
   const {settings, writes} = recording(t);
   const {request, seen} = publicSites();
-  for (const [date,reason] of [['2027-01-05T02:47Z','calendar-unknown'], ['2026-10-01T15:47Z','outside-slot']]) {
+  for (const [date,reason] of [['2028-01-05T02:47Z','calendar-unknown'], ['2026-10-01T15:47Z','outside-slot']]) {
     const at = Date.parse(date);
     const {request:fetchSite} = publicSites();
     // The holiday fixture predates this release. A future publication must be rejected.
-    const result = JSON.parse(await tick(at, settings, at, date.startsWith('2027') ? request : fetchSite));
+    const result = JSON.parse(await tick(at, settings, at, date.startsWith('2028') ? request : fetchSite));
     assert.equal(result.calendar, reason);
     assert.equal(result.target, null);
-    if (date.startsWith('2027')) assert.equal(result.audit,'verified');
+    if (date.startsWith('2028')) assert.equal(result.audit,'verified');
     else assert.equal(result.site,'origin-unreachable');
     await assert.rejects(tick(at, {...settings, DISPATCH_ENABLED:'true'}, at, request), new RegExp(reason));
   }
