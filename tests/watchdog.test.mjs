@@ -35,6 +35,12 @@ function fixture(options = {}) {
     assert.ok(init.signal instanceof AbortSignal);
     if (u.host === "li2396803.github.io") {
       assert.equal(init.headers.Authorization, undefined);
+      if (["/ebbflow/data/market.json", "/ebbflow/data/legacy/market.json"].includes(u.pathname)) {
+        const market = u.pathname.includes("/legacy/") ? options.legacyMarket : options.market;
+        if (market === null) return new Response(null, { status: 503 });
+        return Response.json({ dates: [date], scaleAsOf: date, sh: { scale: [1] },
+          sz: { scale: [2] }, total: { scale: [3] }, ...market });
+      }
       if (u.pathname === "/ebbflow/data/quality.json" && options.quality) return Response.json(options.quality);
       if (u.pathname === "/ebbflow/data/meta.json") return Response.json({ initialized: true,
         repo: "https://github.com/li2396803/ebbflow", lastTradeDate: date,
@@ -390,6 +396,7 @@ test("目标日达到且沪深官方和质量已确认时跳过原生早间，�
   const shouldRun = async patch => (await check(native, morning, fixture({ ...options, quality, ...patch }).request)).run;
   assert.equal(await shouldRun({}), false);
   assert.equal(await shouldRun({ date: "2026-12-16" }), true);
+  assert.equal(await shouldRun({ legacyMarket: { scaleAsOf: "2026-12-16" } }), true);
   assert.equal(await shouldRun({ quality: null }), true);
   assert.equal(await shouldRun({ quality: { ...quality, generatedAt: "2026-12-17T19:38:00Z" } }), true);
   quality.detail.days[0].perSource.szse.validation.status = "incomplete";
@@ -541,6 +548,14 @@ test("10:17 对成功原生早班也核对日期、两地覆盖与校验，失�
     last: { at: "2026-12-18T01:11:30Z" } };
   const shouldRun = async patch => (await check({ ...native, ENABLED: "" }, morning, fixture({ ...options, ...patch }).request)).run;
   assert.equal(await shouldRun({}), false);
+  const staleScale = { dates: ["2026-12-16", date], scaleAsOf: "2026-12-16",
+    sh: { scale: [1, null] }, sz: { scale: [2, null] }, total: { scale: [3, null] } };
+  assert.equal(await shouldRun({ market: staleScale, legacyMarket: staleScale }), true);
+  assert.equal(await shouldRun({ legacyMarket: { scaleAsOf: "2026-12-16" } }), true);
+  assert.equal(await shouldRun({ legacyMarket: { dates: ["2026-12-16"] } }), true);
+  assert.equal(await shouldRun({ market: { sh: { scale: [null] } } }), true);
+  assert.equal(await shouldRun({ legacyMarket: { total: { scale: [0] } } }), true);
+  assert.equal(await shouldRun({ legacyMarket: null }), true);
   assert.equal(await shouldRun({ quality: null }), true);
   assert.equal(await shouldRun({ date: "2026-12-16" }), true);
   assert.equal(await shouldRun({ runs: [{ ...earlyComplete, conclusion: "failure" }] }), true);

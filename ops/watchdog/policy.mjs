@@ -153,7 +153,7 @@ export async function dispatch(slot, token, request = fetch) {
 }
 
 // 原生 cron 不能因为状态不明而停跑。只有同一时段已成功补偿、实际部署匹配时才跳过。
-// 上午仍缺目标交易日则正常补抓；晚间只要求预取完成。
+// 上午的两套口径都要有目标交易日的正式规模；晚间只要求预取完成。
 export async function coveredByWatchdog(slot, now, token, request = fetch, external = true) {
   const runs = await history(now, token, request);
   const early = slot.am ? slotFor(slot.start, "early") : null;
@@ -166,6 +166,20 @@ export async function coveredByWatchdog(slot, now, token, request = fetch, exter
   const m = await publication(now, run, token, request);
   if (!slot.am) return true;
   if (m.lastTradeDate < slot.target) return false;
+  const markets = await Promise.all(["market", "legacy/market"].map(file =>
+    read(pages + file + ".json?t=" + now, token, request)));
+  if (!markets.every(market => {
+    const dates = market?.dates;
+    if (!Array.isArray(dates) || dates.at(-1) !== m.lastTradeDate ||
+        !validDate(market.scaleAsOf) || market.scaleAsOf < slot.target ||
+        market.scaleAsOf > m.lastTradeDate || !dates.includes(market.scaleAsOf)) return false;
+    const index = dates.indexOf(slot.target);
+    return index >= 0 && dates.lastIndexOf(slot.target) === index && ["sh", "sz", "total"].every(key => {
+      const scale = market[key]?.scale;
+      return Array.isArray(scale) && scale.length === dates.length &&
+        Number.isFinite(scale[index]) && scale[index] > 0;
+    });
+  })) return false;
   if (!matches(run, early)) return true;
   // 提前派发后若只用回补源达到了目标日，仍让原生早间任务补验两家交易所。
   const quality = await read(pages + "quality.json?t=" + now, token, request);
