@@ -24,6 +24,15 @@ function list(date = target, reportDate = "2026-12-18") {
     data: Array.from({ length: 20 }, (_, i) => ({ sys_key: String(159901 + i), dqgm: "1,234.50" })) }];
 }
 
+test("short 1105 heading uses the size date independently of the report date", () => {
+  const data = list();
+  data[0].metadata.cols.dqgm = "当前规模(万份)(2026-12-17)";
+  const r = validate("list", data, "2026-12-18");
+  assert.equal(r.state, "absent");
+  assert.equal(r.date, "2026-12-17");
+  assert.equal(r.reportDate, "2026-12-18");
+});
+
 test("archived SZSE page retains official total, first-page precision and verified date", () => {
   const data = history();
   data[0].data.reverse();

@@ -83,7 +83,17 @@ function base64(bytes) {
   return btoa(raw);
 }
 
-export async function sample(kind, target, io) {
+async function sendPreview(service, source, bytes, header) {
+  try {
+    const res = await service.fetch("https://preview.internal/" + source, {
+      method: "POST", headers: { "X-Capture": JSON.stringify(header) }, body: bytes,
+    });
+    await res.body?.cancel();
+    return res.status === 204 ? "verified" : "rejected";
+  } catch { return "unavailable"; }
+}
+
+export async function sample(kind, target, io, page) {
   const { request, clock } = io;
   const start = iso(clock()), url = urlFor(kind, target);
   const isSite = kind === "gh" || kind === "cf", book = kind === "book";
@@ -107,19 +117,25 @@ export async function sample(kind, target, io) {
     meta.at = iso(clock());
     const age = r.headers.get("Age");
     meta.age = age && /^\d+$/.test(age) ? Number(age) : null;
+    if (page && io.service && kind === "sse") {
+      const preview = await sendPreview(io.service, kind, bytes, { target, at: meta.at, ...page });
+      return { ...meta, state: "captured", preview };
+    }
     if (book) {
       if (r.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase() !== mime ||
           bytes.length < 1024 || bytes[0] !== 80 || bytes[1] !== 75 || bytes[2] !== 3 || bytes[3] !== 4) {
         throw Error("bad-xlsx");
       }
       // This only proves transport. Run the full XLSX validator offline before counting a hit.
+      if (page && io.service) meta.preview = await sendPreview(io.service, "szse", bytes,
+        { target, at: meta.at, ...page });
       return { ...meta, state: "captured", size: bytes.length, base64: base64(bytes) };
     }
     const data = JSON.parse(decoder.decode(bytes));
     if (isSite) return { ...meta, ...site(data, target, clock()) };
     const { pairs, ...result } = validate(kind, data, target);
     return { ...meta, ...result, ...(pairs.length ? { digest: await sha(pairs) } : {}),
-      ...(kind === "szse" ? { pairs } : {}) };
+      ...(kind === "szse" || kind === "ssePage" && io.service ? { pairs } : {}) };
   } catch (e) {
     const code = e.name === "TimeoutError" ? "timeout" : e instanceof SyntaxError ? "json" :
       /^(?:bad-[a-z-]+|http|empty|closed-target)$/.test(e.message) ? e.message : "network";
@@ -127,7 +143,7 @@ export async function sample(kind, target, io) {
   }
 }
 
-export async function run(scheduledTime, kv, request = fetch, clock = Date.now) {
+export async function run(scheduledTime, kv, request = fetch, clock = Date.now, service = null) {
   const now = clock();
   if (!Number.isSafeInteger(scheduledTime) || now < scheduledTime || now - scheduledTime > 2 * minute) return;
   let slot;
@@ -139,7 +155,7 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
   }
   if (!slot) return;
   const { m, target, morning } = slot;
-  const io = { request, clock };
+  const io = { request, clock, service };
   const state = await kv.get("control", "json") || {};
   if (state.last >= scheduledTime) return;
   if (state.target !== target) {
@@ -147,16 +163,18 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
     state.seen = {};
     state.lastBook = 0;
     state.partial = false;
-    state.bookCaptured = false;
+    state.previewSh = null;
+    state.previewSz = null;
+    state.shRetry = false;
   }
   const row = { target, scheduled: iso(scheduledTime), at: iso(now) };
   state.recent = (state.recent || []).filter(t => t > scheduledTime - 60 * minute);
-  const checks = async kind => {
+  const checks = async (kind, page) => {
     const market = kind.startsWith("sse") ? "sh" : "sz";
     if (state[market] > clock()) return { state: "cooldown", at: iso(clock()) };
     if (state.recent.length >= 30) return { state: "cooldown", code: "budget", at: iso(clock()) };
     state.recent.push(scheduledTime);
-    const p = await sample(kind, target, io);
+    const p = await sample(kind, target, io, page);
     if (p.state === "seen") state.seen[kind] = true;
     if ([401,403,429].includes(p.status) || p.retryAt > clock()) {
       state[market] = Math.max(clock() + 60 * minute, p.retryAt || 0);
@@ -166,12 +184,19 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
   // Cap total outbound exchange calls across all formats at 30 per rolling hour.
   // Once visible, slow down the source but keep checking for morning revisions.
   const due = kind => !state.seen[kind] || m % (morning ? 15 : 30) === 0;
+  const checkpoint = morning && [360, 540, 660].includes(m);
   await Promise.all([
     (async () => {
-      // Cloudflare Free has a 10 ms CPU budget. Timing five rows plus the
-      // exchange-declared total is enough here. The independent GitHub runner
-      // validates all Shanghai rows and keeps its result under `sse`.
-      if (due("ssePage")) row.ssePage = await checks("ssePage");
+      if (!due("ssePage") && !(service && state.shRetry)) return;
+      const { pairs, ...page } = await checks("ssePage");
+      row.ssePage = page;
+      if (!service || page.state !== "seen") return;
+      const version = page.count + "/" + page.digest;
+      if (state.previewSh === version && !checkpoint && !state.shRetry) return;
+      // Keep CF captures distinct from the production runner's independent sse observations.
+      row.shCapture = await checks("sse", {count: page.count, pairs});
+      state.shRetry = row.shCapture.preview !== "verified";
+      if (!state.shRetry) state.previewSh = version;
     })(),
     (async () => {
       // Retain the first Shenzhen workbook plus three morning checkpoints.
@@ -181,13 +206,14 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
       if (due("szse") || retryBook) {
         const { pairs, ...page } = await checks("szse");
         row.szse = page;
-        const morningBook = morning && [360, 540, 660].includes(m);
-        if (page.state === "seen" && (retryBook || !state.bookCaptured || morningBook)) {
+        const version = page.count + "/" + page.digest;
+        const changed = service && state.previewSz !== version && scheduledTime - state.lastBook >= 10 * minute;
+        if (page.state === "seen" && (retryBook || !state.lastBook || changed || checkpoint)) {
           state.lastBook = scheduledTime;
-          const { base64: payload, ...info } = await checks("book");
+          const { base64: payload, ...info } = await checks("book", {count: page.count, pairs});
           row.attachment = info;
-          state.partial = !payload || info.size < 10000;
-          if (payload && !state.partial) state.bookCaptured = true;
+          state.partial = !payload || info.size < 10000 || Boolean(service && info.preview !== "verified");
+          if (info.preview === "verified") state.previewSz = version;
           if (payload) {
             info.key = "book/" + target + "/" + row.scheduled;
             await kv.put(info.key, JSON.stringify({ target, start: info.start, at: info.at,
@@ -210,7 +236,9 @@ export async function run(scheduledTime, kv, request = fetch, clock = Date.now) 
 export default {
   async scheduled(event, env) {
     event.noRetry();
-    const row = await run(event.scheduledTime, env.OBSERVATIONS);
+    const row = await run(event.scheduledTime, env.OBSERVATIONS, fetch, Date.now, env.VERIFIER);
+    if (row?.shCapture || row?.attachment) console.log("preview", row.target,
+      row.shCapture?.preview ?? "-", row.attachment?.preview ?? "-");
     if (row) console.log("timing", row.target, ...["sse","ssePage","szse","attachment","list","gh","cf"]
       .map(k => k + "=" + (row[k]?.code || row[k]?.state || "-")));
   },

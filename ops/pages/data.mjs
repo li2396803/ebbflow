@@ -33,10 +33,45 @@ const raw = async (path,limit) => {
     return bytes;
   } finally {clearTimeout(timer)}
 };
+// A separate, read-only feed. Only normalized exchange rows can leave this
+// endpoint. No request parameters are used as keys or forwarded to an origin.
+async function preview(req, env, ctx) {
+  const key = new URL("/__ef-preview-v1", req.url).href;
+  const headers = {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "public, max-age=45",
+    "Access-Control-Allow-Origin": "https://li2396803.github.io",
+    "X-Content-Type-Options": "nosniff",
+  };
+  try {
+    const cached = await caches.default.match(key);
+    if (cached) return req.method === "HEAD" ? new Response(null, {headers}) : cached;
+    const reports = await Promise.all(["sse","szse"].map(async source => {
+      const item = await env.PREVIEW.get("latest/" + source, {type:"json", cacheTtl:60});
+      if (!item) return null;
+      const {target, at, unit, count, rows} = item;
+      const pattern = source === "sse" ? /^5\d{5}$/ : /^1\d{5}$/;
+      if (item.source !== source || unit !== "万份" || !dateRE.test(target) ||
+          !Number.isFinite(Date.parse(at)) || Date.parse(at) > Date.now() + 60000 ||
+          !Array.isArray(rows) || count !== rows.length || count < 100 || count > 2000 ||
+          !rows.every((pair,i) => Array.isArray(pair) && pair.length === 2 &&
+            typeof pair[0] === "string" && pattern.test(pair[0]) &&
+            (!i || pair[0] > rows[i-1][0]) && Number.isFinite(pair[1]) && pair[1] >= 0))
+        return null;
+      return {source, target, at, unit, count, rows};
+    }));
+    const response = Response.json({reports:reports.filter(Boolean)}, {headers});
+    ctx.waitUntil(caches.default.put(key, response.clone()).catch(()=>{}));
+    return req.method === "HEAD" ? new Response(null, {headers}) : response;
+  } catch {
+    return new Response(null, {status:503, headers:{"Cache-Control":"no-store"}});
+  }
+}
 export default {
   async fetch(req,env,ctx) {
     const url=new URL(req.url);
     if (!['GET','HEAD'].includes(req.method) || !url.pathname.startsWith('/data/')) return env.ASSETS.fetch(req);
+    if (url.pathname === "/data/preview.json" && !url.search) return preview(req, env, ctx);
     const root=url.pathname.startsWith('/data/legacy/')?'/data/legacy/':'/data/';
     let name;
     try{name=decodeURIComponent(url.pathname.slice(root.length))}catch{return new Response(null,{status:400})}

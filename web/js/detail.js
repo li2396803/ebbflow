@@ -511,6 +511,10 @@ function renderMissingDetail(app, name, s) {
 /** 成分 ETF 行内容（抽屉表与聚焦内嵌表共用） */
 export function etfRowHTML(r, totalScale, app) {
   const code = esc(r.code);
+  const notice = app?.market?.roster?.find(x => x.code === r.code);
+  const date = state.rangeInfo?.to || app?.market?.asOf;
+  const status = notice?.delisted <= date ? "已退市" : notice?.liquidation <= date ? "清算退出" :
+    notice?.listed > date ? "尚未上市" : notice?.listed === date && date ? "上市首日" : "";
   const prem = r.premiumEnd;
   const premCls = prem == null ? "flat" : prem > 0.3 ? "up" : prem < -0.3 ? "down" : "flat";
   const premStrong = prem != null && Math.abs(prem) > 2 ? " is-strong" : "";
@@ -522,6 +526,7 @@ export function etfRowHTML(r, totalScale, app) {
     <td class="etf-name-cell">
       <span class="truncate" style="max-width:15ch;display:inline-block" title="${esc(r.name)}">${esc(r.name)}</span>
       <span class="chip chip--sm chip--line" style="margin-left:4px">${esc(r.market || "—")}</span>
+      ${status ? `<span class="chip chip--sm chip--line">${status}</span>` : ""}
       ${renderTags(r.tags, app?.meta?.tagDims)}
     </td>
     <td class="num col-price" data-code="${code}">${r.price != null ? esc(cnum(r.price, 3)) : "—"}</td>

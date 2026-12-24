@@ -11,6 +11,7 @@ import * as api from "./api.js";
 import * as chart from "./chart.js";
 import * as ui from "./ui.js";
 import * as views from "./views.js";
+import { renderExchange, refreshExchange } from "./exchange.js";
 import {
   PRESETS,
   METRICS,
@@ -2531,6 +2532,7 @@ async function checkPublication(force = false) {
       (!force && Date.now() - checkedAt < 60000) ||
       document.activeElement?.matches("input, textarea, [contenteditable=true]")) return;
   checkedAt = Date.now();
+  void refreshExchange(app);
   checkingPublication = true;
   try {
     if (await api.hasNewPublication() && !document.hidden &&
@@ -2646,6 +2648,7 @@ async function loadTaxonomyData() {
   // 口径切换后 cat 可能被重置，这里把 URL 对齐一次，保证刷新可还原
   writeURL({ replace: true });
   setDataBadge(api.net.mode === "live" ? "live" : "static", api.net.mode === "live" ? "本地服务" : "静态数据");
+  renderExchange(app);
   renderView();
   views.syncNavActive(app);
   fillPlaceholders();
@@ -2738,6 +2741,10 @@ async function boot() {
 
   try {
     await loadTaxonomyData();
+    void refreshExchange(app);
+    setInterval(() => {
+      if (state.view === "overview") void refreshExchange(app);
+    }, 90000);
 
     document.addEventListener("visibilitychange", () => checkPublication());
     window.addEventListener("pageshow", e => { if (e.persisted) checkPublication(true); });
