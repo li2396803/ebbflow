@@ -23,7 +23,7 @@ export function exchangeReports(market, coverage, reports, now = Date.now()) {
         item.rows.every((r, i, a) => Array.isArray(r) && r.length === 2 && pattern.test(r[0]) &&
           (!i || r[0] > a[i - 1][0]) && Number.isFinite(r[1]) && r[1] >= 0)) {
       const status = source === "sse" ? "整表快报" :
-        at < Date.parse(item.target + "T09:00:00+08:00") + 86400000 ? "晚间参考 · 待次晨复核" : "早间复核 · 待入库";
+        at < Date.parse(item.target + "T09:00:00+08:00") + 86400000 ? "晚间参考 · 待次晨复核" : "参考 · 待正式入库";
       result.push({ ...item, status, time: beijing(at).slice(5, 16).replace("T", " "), preview:true });
     } else if (verified && baseline?.length && baseline.length === coverage.shares?.[source]) {
       result.push({ source, target:market.asOf, count:baseline.length, rows:baseline, status:"正式份额" });
@@ -80,7 +80,7 @@ export function renderExchange(app) {
   host.innerHTML = `${rows.length ? `<details class="exchange-data">
     <summary>交易所份额 ${labelsHTML}</summary>
     <div class="exchange-body">
-      <p>交易所原表口径，含已披露的上市前份额。快报独立展示，规模与净申购按正式数据计算。时间均为北京时间。</p>
+      <p>交易所原表口径，含已披露的上市前份额。快报独立展示，规模与净申购按正式数据计算。采集时间为北京时间，可能读到交易所缓存，不代表官方发布时间。</p>
       <div class="exchange-tools"><input type="search" aria-label="查询 ETF 份额" placeholder="输入 ETF 代码" maxlength="6" inputmode="numeric">
         <button type="button" class="btn btn--sm">下载全部份额 CSV</button></div>
       <div class="exchange-results"></div>
