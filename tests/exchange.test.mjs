@@ -35,10 +35,11 @@ test("错日、重复代码、错市场、缺行或异常份额回退到正式�
 test("QDII 迟报时其他组独立计价，不把部分净值当作完整规模", () => {
   const {db,cleanup} = tmpDb("pricing-groups");
   try {
-    const dates = [asOf,target], codes = ["159001","159002","159003"];
+    const dates = [asOf,target], codes = ["159001","159002","159003","159005"];
     const universe = mkUniverse({ 测试: {codes} });
     seedFunds(db,codes);
     db.prepare("UPDATE fund SET name='测试ETF(QDII)' WHERE code IN ('159001','159002')").run();
+    db.prepare("UPDATE fund SET name='测试货币ETF' WHERE code='159005'").run();
     for (const date of dates) {
       seedShareRows(db,date,codes.map(c=>[c,10000,"szse"]));
       seedNavRows(db,date,[["159001",1],["159003",2]]);
@@ -46,7 +47,8 @@ test("QDII 迟报时其他组独立计价，不把部分净值当作完整规模
     recomputeAll(db,{dates,universe});
     const result = metaGet(db,"pricing:latest");
     assert.equal(result.date,target);
-    assert.deepEqual(result.qdii,{total:2,hit:1,scale:null});
-    assert.deepEqual(result.other,{total:1,hit:1,scale:2});
+    assert.deepEqual(result.qdii,{total:2,hit:1,scale:null,missing:["159002"]});
+    assert.deepEqual(result.money,{total:1,hit:0,scale:null,missing:["159005"]});
+    assert.deepEqual(result.other,{total:1,hit:1,scale:2,missing:[]});
   } finally { cleanup(); }
 });

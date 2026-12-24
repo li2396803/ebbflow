@@ -58,6 +58,7 @@ export function renderExchange(app) {
   const pending = coverage?.missingQdii || [];
   const pricing = app.market?.pricing;
   const progress = g => g.total ? `${g.hit}/${g.total} 只${g.scale != null ? " · " + g.scale.toLocaleString("zh-CN", {maximumFractionDigits:1}) + " 亿元" : " · 规模待补"}` : "暂无";
+  const segments = pricing ? [["其他 ETF", pricing.other], ["QDII", pricing.qdii], ["货币 ETF", pricing.money]] : [];
   const id = JSON.stringify([app.meta?.updatedAt, app.meta?.taxonomy, items.map(x => [x.at,x.target,x.source])]);
   if (host.dataset.version === id) return;
   host.dataset.version = id;
@@ -85,9 +86,11 @@ export function renderExchange(app) {
       <div class="exchange-results"></div>
     </div></details>` : ""}
     ${pricing || pending.length ? `<details><summary>${esc(pricing?.date || coverage.date)} · 净值进度
-      ${pricing ? `<span>其他 ETF · ${esc(progress(pricing.other))}</span><span>QDII · ${esc(progress(pricing.qdii))}</span>` : `QDII 待补 ${pending.length} 只`}</summary>
-      <div class="exchange-body">按基金名称是否标明 QDII 分组。分组规模仅在本组净值齐全时显示。
-      ${pending.length ? `<br>有行情、净值待补的 QDII（${pending.length} 只） · ${esc(pending.join("、"))}` : ""}
+      ${pricing ? segments.map(([label,g]) => `<span>${label} · ${esc(progress(g))}</span>`).join("") : `QDII 待补 ${pending.length} 只`}</summary>
+      <div class="exchange-body">按基金名称和类型区分 QDII、货币 ETF 与其余 ETF。分组规模仅在本组净值齐全时显示。
+      ${pricing ? segments.filter(([,g]) => g.missing.length).map(([label,g]) =>
+        `<br>${label} 待补（${g.missing.length} 只） · ${esc(g.missing.join("、"))}`).join("") :
+        pending.length ? `<br>有行情、净值待补的 QDII（${pending.length} 只） · ${esc(pending.join("、"))}` : ""}
       ${app.meta.pendingNav?.length ? `<br>净值待补小类 · ${esc(app.meta.pendingNav.join("、"))}` : ""}</div></details>` : ""}
     ${notices ? `<details><summary>近期上市与退出 · ${roster.length} 只</summary><ul class="exchange-body">${notices}</ul></details>` : ""}`;
   if (!rows.length) return;
