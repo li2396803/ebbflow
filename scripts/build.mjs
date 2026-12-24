@@ -42,7 +42,7 @@ if (!s.days && !s.series) {
 }
 // Rebuild the derived tables in the local cache copy on standalone releases.
 // A restored database can predate changes to the ETF roster and trading dates.
-if (process.env.GITHUB_ACTIONS === "true" && s.marketDays >= 1000 && s.rows && s.navRows) {
+if (process.env.GITHUB_ACTIONS === "true" && process.env.SKIP_VITE !== "1" && s.marketDays >= 1000 && s.rows && s.navRows) {
   const stats = rebuild(db);
   if (!stats.v2 || stats.v2.error || stats.v2.skipped) throw Error("双口径名录重算失败");
 }
