@@ -20,7 +20,7 @@ test("快报按市场独立更新，深市留标记，次日冲突时不将旧�
   assert.equal(next.target,target);
   assert.match(next.status,/参考/);
   const fresh = {...sz,at:"2026-12-25T09:01:00+08:00"};
-  assert.match(exchangeReports(market,coverage,[fresh],now+86400000)[1].status,/待入库/);
+  assert.match(exchangeReports(market,coverage,[fresh],now+86400000)[1].status,/参考 · 待正式入库/);
   assert.equal(exchangeReports({...market,asOf:target},{...coverage,date:target},[sz],now)[1].status,"正式份额");
   assert.equal(exchangeReports(market,{...coverage,szseVerifiedAt:null},[],now).length,1);
 });
