@@ -3,7 +3,7 @@
 import { previous, trading, validDate } from "../watchdog/calendar.mjs";
 
 const sseId = "COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L";
-const listHeading = /^当前规模\((万份|份)\)该字段T日晚间更新的T日规模仅供参考[，,]以T\+1日早间更新的T日规模为准\((\d{4}-\d\d-\d\d)\)$/;
+const listHeading = /^当前规模\((万份|份)\)(?:该字段T日晚间更新的T日规模仅供参考[，,]以T\+1日早间更新的T日规模为准)?\((\d{4}-\d\d-\d\d)\)$/;
 const historyHeading = /^基金规模\((万份|份)\)$/;
 const decimal = /^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/;
 

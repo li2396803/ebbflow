@@ -695,6 +695,51 @@ html[data-rail="collapsed"] .shell {
 }
 
 /* 网格 */
+.exchange-strip {
+  font-size: var(--fs-xs);
+  color: var(--ink-2);
+}
+.exchange-strip summary {
+  padding: var(--sp-3) var(--sp-4);
+  cursor: pointer;
+  font-weight: 550;
+}
+.exchange-strip details + details { border-top: 1px solid var(--line); }
+.exchange-strip summary > span {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  margin-left: var(--sp-4);
+}
+.exchange-strip small { color: var(--ink-3); }
+.exchange-live { color: var(--accent); font-weight: 650; }
+.exchange-body {
+  padding: 0 var(--sp-4) var(--sp-3);
+  line-height: 1.8;
+  overflow-wrap: anywhere;
+  max-height: 22rem;
+  overflow: auto;
+}
+.exchange-tools, .exchange-results > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  justify-content: space-between;
+  padding: var(--sp-1) 0;
+}
+.exchange-results > div { border-bottom: 1px solid var(--line); }
+.exchange-tools input {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  padding: var(--sp-1) var(--sp-2);
+  color: var(--ink);
+  max-width: 100%;
+}
+@media (max-width: 768px) {
+  .exchange-strip summary > span { display: flex; margin: var(--sp-1) 0 0; }
+}
 .grid {
   display: grid;
   gap: var(--sp-4);

@@ -18,6 +18,7 @@ import path from "node:path";
 import { openDb, dbStats, axisDiagnostics, dayCoverage } from "../lib/db.mjs";
 import { loadShares as loadSharesRaw } from "../lib/invariants.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
+import { outsideListing } from "../lib/roster.mjs";
 import { loadShares, loadSeries, officialCountsFromShares, resolveMarketModes, matchesShareMode, numericChecks, suspiciousJumps, BAND, detectUnitOutliers, filterIsolated } from "../lib/invariants.mjs";
 import { projectRoot, readJsonFile } from "../lib/cli.mjs";
 
@@ -188,7 +189,8 @@ function checkDb() {
           // 模式不同，拿今天的模式去过滤昨天的行会误删 Tushare 兜底（审计会与库值对不上）。
           const mode = modes.get(d) ?? { sh: "all", sz: "all" };
           const modePrev = modes.get(prevD) ?? { sh: "all", sz: "all" };
-          const pick = (m, code, mo) => {
+          const pick = (m, code, mo, date) => {
+            if (outsideListing(code, date)) return null;
             const r = m?.get(code);
             return matchesShareMode(code, r, mo) ? r : null;
           };
@@ -197,13 +199,13 @@ function checkDb() {
           let expFlow = 0;
           let flowHit = 0;
           for (const code of codes) {
-            const r = pick(day, code, mode);
+            const r = pick(day, code, mode, d);
             const nav = navs?.get(code);
             if (r && nav != null) {
               expScale += (r.wan / 1e4) * nav;
               scaleHit++;
             }
-            const p = pick(prevDay, code, modePrev);
+            const p = pick(prevDay, code, modePrev, prevD);
             if (r && p && nav != null && !(listDate.get(code) === d)) {
               // 当日单位计价：flow = (w − p·m_{t−1}/m_t) / 1e4 × nav（审计 E1 的修正公式）
               const mt = adjust(code, d, 1);
@@ -275,7 +277,7 @@ function checkDb() {
         let prevWan = null;
         let prevD = null;
         for (const d of dates) {
-          const w = sh.get(d);
+          const w = outsideListing(code, d) ? null : sh.get(d);
           const nav = nv.get(d);
           if (w != null && prevWan != null && nav != null && nav > 0 && listDates.get(code) !== d) {
             const mt = factor(code, d);
@@ -342,8 +344,8 @@ function checkDb() {
               const n0 = db.prepare("SELECT nav FROM nav WHERE code=? AND date=?").get(e.code, from)?.nav ?? null;
               const s1 = db.prepare("SELECT wan FROM share WHERE code=? AND date=?").get(e.code, last)?.wan ?? null;
               const n1 = db.prepare("SELECT nav FROM nav WHERE code=? AND date=?").get(e.code, last)?.nav ?? null;
-              const end = s1 != null && n1 != null ? (s1 / 1e4) * n1 : null;
-              const start = s0 != null && n0 != null ? (s0 / 1e4) * n0 : null;
+              const end = !outsideListing(e.code, last) && s1 != null && n1 != null ? (s1 / 1e4) * n1 : null;
+              const start = !outsideListing(e.code, from) && s0 != null && n0 != null ? (s0 / 1e4) * n0 : null;
               const chg = end != null && start != null && start > 0 ? ((end - start) / start) * 100 : null;
               checked++;
               const close = (a, b, tol) => (a == null && b == null) || (a != null && b != null && Math.abs(a - b) <= tol);

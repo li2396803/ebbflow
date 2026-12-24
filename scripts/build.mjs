@@ -5,6 +5,7 @@ import path from "node:path";
 import { openDb, dbStats, putSeries, metaSet } from "../lib/db.mjs";
 import { projectRoot, readJsonFile, runLocalBin } from "../lib/cli.mjs";
 import { buildSite } from "../lib/build/site.mjs";
+import { rebuild } from "../lib/pipeline.mjs";
 
 const ROOT = projectRoot(import.meta.url);
 // 前端构建：把 web/ 打成带哈希的产物（SKIP_VITE=1 可跳过，只重建数据）
@@ -38,6 +39,12 @@ if (!s.series && fs.existsSync(path.join(ROOT, "data", "series.json"))) {
 if (!s.days && !s.series) {
   console.error("没有可用数据：请先运行 npm run update（联网抓取）或 npm run backfill（全量回补）");
   process.exit(1);
+}
+// Rebuild the derived tables in the local cache copy on standalone releases.
+// A restored database can predate changes to the ETF roster and trading dates.
+if (process.env.GITHUB_ACTIONS === "true" && process.env.SKIP_VITE !== "1" && s.marketDays >= 1000 && s.rows && s.navRows) {
+  const stats = rebuild(db);
+  if (!stats.v2 || stats.v2.error || stats.v2.skipped) throw Error("双口径名录重算失败");
 }
 const info = buildSite(db);
 console.log("站点已重建：", info);

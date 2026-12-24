@@ -222,9 +222,9 @@ export function renderOverview(app) {
     host.innerHTML = [
       `<span class="vh-optional">${esc(meta.title || "ETF 细分行业资金流向")}</span>`,
       `<span class="chip chip--line">${daily ? "份额" : "数据"}截至 ${esc(meta.lastTradeDate || "—")}</span>`,
-      exchanges.length && !(app.market?.asOf === r?.to && app.market?.total?.scale?.at(-1) == null) ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
+      exchanges.length && !app.market?.official ? `<span class="chip chip--line" title="最新交易日入库的官方份额记录，含未纳入行业分类的 ETF">官方份额 · ${esc(exchanges.join(" / "))}</span>` : "",
       coverage?.qdiiNav > 0 ? `<span class="chip chip--line" title="按历史单位净值逐日核对。主源更新后会自动复核。">天天基金 · ${esc(coverage.qdiiNav)} 只 QDII 净值</span>` : "",
-      coverage?.missingQdii?.length ? `<span class="chip chip--warn" title="${esc(coverage.date)} · ${esc(coverage.missingQdii.join("、"))}">跨境净值尚缺 ${esc(coverage.missingQdii.length)} 只 · 自动复查</span>`
+      coverage?.missingQdii?.length ? `<span class="chip chip--warn" title="${esc(coverage.date)} · ${esc(coverage.missingQdii.join("、"))}">QDII 净值待补 ${esc(coverage.missingQdii.length)} 只</span>`
         : meta.pendingNav?.length ? `<span class="chip chip--warn" title="${esc(meta.pendingNav.join("、"))}">净值待补 · ${esc(meta.pendingNav.length)} 个小类</span>` : "",
       `<span class="chip chip--line">${esc(rangeText(app))}</span>`,
       meta.counts ? `<span class="chip chip--line vh-optional">${meta.counts.subs} 小类 / ${meta.counts.etfs} 只 ETF</span>` : "",

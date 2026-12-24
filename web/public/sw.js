@@ -132,6 +132,8 @@ self.addEventListener("fetch", (event) => {
   }
 
   const path = url.pathname;
+  // Preview timestamps must always come from the live feed.
+  if (path.endsWith("/data/preview.json")) return;
   if (/\/data\/archive\//.test(path)) {
     event.respondWith(cacheFirst(req, ARCHIVE_CACHE));
     return;

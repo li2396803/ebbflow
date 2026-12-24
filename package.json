@@ -13,7 +13,7 @@
     "build": "node scripts/build.mjs",
     "backfill": "node scripts/backfill.mjs",
     "reconcile": "node scripts/reconcile.mjs",
-    "test": "node tests/runner.mjs && npm run test:szse",
+    "test": "node tests/runner.mjs && node --test tests/roster.test.mjs tests/exchange.test.mjs && npm run test:szse",
     "test:szse": "node --test tests/szse-regression.test.mjs tests/szse-report.test.mjs tests/szse-recovery.test.mjs tests/szse-publish.test.mjs tests/szse-evidence.test.mjs",
     "verify:origin": "node scripts/verify-origin.mjs",
     "lint": "node scripts/lint.mjs",

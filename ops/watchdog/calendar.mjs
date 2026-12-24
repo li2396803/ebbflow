@@ -1,5 +1,6 @@
 // 每年按境内交易所休市公告补齐。仅在已核实的闭区间内将未休市的周一至周五视为交易日。
 // https://www.sse.com.cn/disclosure/announcement/general/c/c_20251222_10802507.shtml
+// https://www.sse.com.cn/disclosure/announcement/general/c/c_20261223_10841920.shtml
 // https://www.szse.cn/disclosure/notice/general/t20261223_624535.html
 export const calendar = {
   from: "2026-01-01",
