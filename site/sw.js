@@ -8,21 +8,21 @@
    · data/archive/*：cache-first（历史快照不可变）
    · assets/*：cache-first（文件名带内容哈希）
    ========================================================================== */
-const BUILD = "cfd1a9e304d9";
+const BUILD = "14ab3b8697ee";
 const PRECACHE = [
   "./",
   "./index.html",
   "./manifest.webmanifest",
-  "assets/echarts-u7iJ8IFr.js",
+  "assets/echarts-GAIji575.js",
   "assets/favicon-32-ZsoecZyu.png",
   "assets/favicon-DC2ug5o6.svg",
   "assets/icon-192.png",
   "assets/icon-512.png",
   "assets/icon-maskable-512.png",
-  "assets/index-Bfokt52X.js",
+  "assets/index-S1nytrlv.js",
   "assets/parse-worker-Cf78Uxl7.js",
-  "assets/style-BhGeFOle.css",
-  "assets/vendor-echarts-C7yKnvF3.js"
+  "assets/style-D5IEBWbE.css",
+  "assets/vendor-echarts-BurlVz0m.js"
 ];
 
 const SHELL_CACHE = `ebbflow-shell-${BUILD}`;
@@ -146,6 +146,8 @@ self.addEventListener("fetch", (event) => {
   }
 
   const path = url.pathname;
+  // Preview timestamps must always come from the live feed.
+  if (path.endsWith("/data/preview.json")) return;
   if (/\/data\/archive\//.test(path)) {
     event.respondWith(cacheFirst(req, ARCHIVE_CACHE));
     return;
