@@ -32,6 +32,14 @@ export function exchangeReports(market, coverage, reports, now = Date.now()) {
   return result;
 }
 
+export function exchangeCsvFilename(items) {
+  const days = [...new Set(items.map(item => item.target))].sort();
+  const sources = new Set(items.map(item => item.source));
+  const scope = sources.size > 1 ? "沪深" : sources.has("sse") ? "沪市" : "深市";
+  const date = days.length === 1 ? days[0] : `混合日期-${days[0]}至${days.at(-1)}`;
+  return `${scope}ETF份额-${date}.csv`;
+}
+
 let reports = [], checking = false;
 export async function refreshExchange(app) {
   if (checking || document.hidden || !navigator.onLine ||
@@ -104,7 +112,7 @@ export function renderExchange(app) {
   };
   input.addEventListener("input", show);
   host.querySelector("button").addEventListener("click", () => {
-    download("沪深ETF份额-" + items.map(i => i.target).sort().at(-1) + ".csv",
+    download(exchangeCsvFilename(items),
       toCSV([["数据日期","交易所","代码","份额（万份）","状态","采集时间（北京）"], ...rows]));
   });
   show();
