@@ -244,6 +244,68 @@ test("离线：清单先联网，断网只回落同口径和同版本，错误�
   assertEq(await request("meta.json?check=1"), undefined);
 });
 
+test("日快照：同日修订优先联网，断网使用最新缓存，在线 404 清理缓存", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { runInNewContext } = await import("node:vm");
+  const origin = "https://example.test";
+  const handlers = {}, stores = new Map(), policies = [];
+  const urlOf = key => typeof key === "string" ? key : key.url;
+  let reply, cacheUnavailable = false;
+  runInNewContext(readFileSync(new URL("../../web/public/sw.js", import.meta.url), "utf8"), {
+    URL, Response, Headers, __PRECACHE_ARRAY__: [],
+    self: { location: { origin }, addEventListener(event, fn) { handlers[event] = fn; } },
+    caches: { async open(name) {
+      if (cacheUnavailable) throw Error("cache unavailable");
+      if (!stores.has(name)) stores.set(name, new Map());
+      const entries = stores.get(name);
+      return {
+        async match(key) { return entries.get(urlOf(key))?.clone(); },
+        async put(key, res) { entries.set(urlOf(key), res); },
+        async delete(key) { return entries.delete(urlOf(key)); },
+      };
+    } },
+    fetch: async (_, opts) => {
+      policies.push(opts?.cache);
+      if (!reply) throw Error("offline");
+      return reply.clone();
+    },
+  });
+  const request = path => {
+    let response;
+    handlers.fetch({ request: new Request(origin + "/ebbflow/" + path), respondWith(p) { response = p; } });
+    return response;
+  };
+  const date = "2026-12-25";
+  for (const prefix of ["data/archive/", "data/legacy/archive/"]) {
+    const path = prefix + date + ".json";
+    reply = Response.json({ date, scale: null });
+    assertEq((await (await request(path)).json()).scale, null);
+    reply = Response.json({ date, scale: 120 });
+    assertEq((await (await request(path)).json()).scale, 120);
+    reply = new Response("<html>", { headers: { "content-type": "text/html" } });
+    await request(path);
+    reply = new Response("unavailable", { status: 503 });
+    assertEq((await request(path)).status, 503);
+    reply = null;
+    const fallback = await request(path);
+    assertEq(fallback.headers.get("X-Ebbflow-Cache"), "offline");
+    assertEq((await fallback.json()).scale, 120);
+    reply = new Response(null, { status: 404 });
+    assertEq((await request(path)).status, 404);
+    reply = null;
+    assertEq((await request(path)).type, "error");
+    assertEq(policies.slice(-7).every(policy => policy === "no-cache"), true);
+    cacheUnavailable = true;
+    reply = Response.json({ date, scale: 130 });
+    assertEq((await (await request(path)).json()).scale, 130);
+    cacheUnavailable = false;
+  }
+  reply = new Response("original");
+  assertEq(await (await request("assets/index-hash.js")).text(), "original");
+  reply = new Response("changed");
+  assertEq(await (await request("assets/index-hash.js")).text(), "original");
+});
+
 test("纽约休市只留空缺净值的规模，分类、图例、成分区间保留已核实的净申购", async () => {
   const { computeStats, state } = await import("../../web/js/state.js");
   const { sumAlignedSeries } = await import("../../web/js/timeline.js");

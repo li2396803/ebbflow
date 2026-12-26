@@ -5,7 +5,7 @@
    策略：
    · 导航请求：network-first，离线回落到缓存的 index.html（应用壳）
    · data/**\/*.json：清单联网优先，按摘要复用分片，断网时只回落到同版
-   · data/archive/*：cache-first（历史快照不可变）
+   · 交易日日快照：network-first（同日规模补齐后可能更新），断网回落
    · assets/*：cache-first（文件名带内容哈希）
    ========================================================================== */
 const BUILD = "__BUILD__";
@@ -52,6 +52,32 @@ async function cacheFirst(req, cacheName) {
   if (hit) return hit;
   const res = await fetch(req);
   if (res && res.ok) cache.put(req, res.clone()).catch(() => {});
+  return res;
+}
+
+// 同一个日快照 URL 可能在净值补齐后更新。HTTP 404/410 是权威结果，不伪装为离线。
+async function revalidateArchive(req) {
+  const cache = await caches.open(ARCHIVE_CACHE).catch(() => null);
+  let res;
+  try {
+    res = await fetch(req, { cache: "no-cache" });
+  } catch {
+    const hit = await cache?.match(req).catch(() => null);
+    if (!hit) return Response.error();
+    const headers = new Headers(hit.headers);
+    headers.set("X-Ebbflow-Cache", "offline");
+    return new Response(hit.body, { headers });
+  }
+  if (cache) {
+    try {
+      if (res.status === 404 || res.status === 410) {
+        await cache.delete(req);
+      } else if (res.ok && /json/i.test(res.headers.get("content-type") || "")) {
+        await res.clone().json();
+        await cache.put(req, res.clone());
+      }
+    } catch { /* 缓存不可用不影响网络结果 */ }
+  }
   return res;
 }
 
@@ -134,8 +160,8 @@ self.addEventListener("fetch", (event) => {
   const path = url.pathname;
   // Preview timestamps must always come from the live feed.
   if (path.endsWith("/data/preview.json")) return;
-  if (/\/data\/archive\//.test(path)) {
-    event.respondWith(cacheFirst(req, ARCHIVE_CACHE));
+  if (/\/data\/(?:legacy\/)?archive\/\d{4}-\d{2}-\d{2}\.json$/.test(path)) {
+    event.respondWith(revalidateArchive(req));
     return;
   }
   if (/\/data\//.test(path) && /\.json$/.test(path)) {
