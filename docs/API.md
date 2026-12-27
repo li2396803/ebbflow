@@ -78,7 +78,7 @@ site/data/
 ├── signature.json            项目身份（project/version/author/repo/fingerprint/origin）
 ├── lastrun.json              本次构建时间与最新交易日（构站时写入）
 ├── charts-<catKey>.json      每个大类一份（v2: broad/industry/theme/...；legacy: 1_宽基市场/...）
-├── archive/<YYYY-MM-DD>.json 每日轻量快照（只保留最近 120 个交易日）
+├── archive/<YYYY-MM-DD>.json 最新交易日轻量快照（冷构建）
 └── legacy/                   同一套结构，legacy 口径
     ├── meta.json … lastrun.json
     ├── charts-<catKey>.json  （key 形如 1_宽基市场、9_债券）
@@ -86,7 +86,7 @@ site/data/
 ```
 
 - `charts-<catKey>.json` 的文件名随口径变化；构建时会清掉上一版遗留的 `charts-*.json`。
-- `archive/` 是**只增不减的日快照**（保留最近 120 个），记录当天的口径、计数、大类表与全市场总量。
+- `archive/` 是**按交易日命名的轻量快照**，记录当天的口径、计数、大类表与全市场总量。公开站点冷构建仅生成最新日期；同日文件可在净值补齐后修订。
 - `market.json` 只有在 `market` 表覆盖足够（≥1000 天且深市有数据）时才生成；缺失时 `/api/market` 返回 404，
   `meta.warnings` 会多一条说明。
 
@@ -452,7 +452,7 @@ legacy 口径的「按文件名取数」，直接映射到 `site/data/legacy/`�
 | `cats[]` | 当天 `tables.cats` 的副本（字段同 §4.2） |
 | `market` | 全市场最后一日快照；`market.json` 缺失时为 `null` |
 
-保留策略：只保留最近 **120** 个交易日的文件（构站时清理更早的）。
+保留策略：GitHub Pages 冷构建只发布最新交易日的快照，旧日期可能返回 `404`。本地重复构建可保留已有快照，最多 120 个；这不是公开端点的保留承诺。同日快照可修订，不应永久缓存。完整历史序列请读取 `market.json` 和 `subs.json`。
 获取方式：静态 `data/archive/<date>.json`（或 legacy 的 `/api/legacy/archive/<date>`）。
 
 ### 4.13 静态文件与错误码
