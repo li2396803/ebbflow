@@ -233,7 +233,7 @@ vs Tushare（`src=ts`；优先现抓，拿不到才用库里的行）。深市�
 ```
 meta.json  tables.json  subs.json  index.json  market.json  quality.json
 signature.json  lastrun.json  charts-<catKey>.json
-archive/<YYYY-MM-DD>.json          # 最近 120 个交易日的轻量快照
+archive/<YYYY-MM-DD>.json          # 按日期命名的轻量快照；公开冷构建只发布最新日期
 legacy/                            # 同构的 legacy 口径子树（含自己的 archive/）
 ```
 

@@ -231,7 +231,7 @@ HTTP/JSON 契约见 [`API.md`](API.md)，本地开发指引见 [`DEVELOPING.md`]
 | `quality` | `quality.json` | 交叉校验摘要 + 完整 `detail` |
 | 身份 | `signature.json` | project/version/author/repo/fingerprint/origin |
 | 运行 | `lastrun.json` | 本次构建时间、最新交易日、耗时 |
-| 快照 | `archive/<YYYY-MM-DD>.json` | 每日轻量快照（口径/计数/大类表/全市场），保留最近 120 个交易日 |
+| 快照 | `archive/<YYYY-MM-DD>.json` | 交易日轻量快照（口径/计数/大类表/全市场）；公开冷构建只发布最新日期，本地可累积至 120 个 |
 | legacy 子树 | `legacy/…` | 同构的一整套（含自己的 `archive/`），供切换口径与 `/api/legacy/*` |
 
 字段级契约（类型/单位/可空/错误码）见 [`API.md`](API.md)。
