@@ -417,3 +417,76 @@ test("不放行名单错位、缺证、错日、额外缺行、早报或无效�
   db.prepare("UPDATE share SET code='199999' WHERE code=? AND date=?").run(other, lastDay);
   assert.equal(write(observed({ ...partial, "199999": 10000 })).code, "LOW_COVERAGE");
 }));
+
+const mixedDay = "2026-12-30";
+const nextMorning = { wallNow: () => Date.parse("2026-12-31T03:00:00Z") };
+const mixedFeed = values => ({
+  ...feed(mixedDay, values), fetchedAt: "2026-12-31T01:10:00Z",
+  sourceUnit: "shares", expectedCount: Object.keys(values).length, countEvidence: "official-json",
+  rawSha256: "b".repeat(64),
+});
+
+test("ETF 报表按 ETF 范围验全：787 个已知代码加两只新基金，32 条 REIT 原始份额不变", withDb(async db => {
+  const etfs = shares(787);
+  const reits = [...Array.from({length:31}, (_,i) => String(180101 + i)), "181001"];
+  const extra = Object.fromEntries(reits.map(c => [c, 50000]));
+  seedFunds(db, Object.keys(etfs));
+  const fund = db.prepare("INSERT INTO fund(code,market,name,type) VALUES(?,'SZ',?,?)");
+  for (const c of reits) fund.run(c, c === "181001" ? "商业不动产" : "基建REIT", c === "181001" ? "REITs" : null);
+  putShares(db, mixedDay, { ...etfs, ...extra });
+  putShares(db, mixedDay, { "510300": { wan: 200, src: "sse" } });
+  markDaySource(db, mixedDay, "sse");
+  markDaySource(db, mixedDay, "ts");
+  const before = shareRows(db, mixedDay).filter(r => reits.includes(r.code));
+  const all = {...etfs, "158092": 200, "158102": 300};
+  const options = { ...nextMorning, todayDate: "2026-12-31", beforeMorning: false };
+  let floor;
+  const result = await recoverSzseOfficial(db, { ...options, fetchReport: async (date, opts) => {
+    floor = opts.minCount;
+    return fetchVerifiedSzseReport(date, { ...opts, relay: null,
+      fetchMetadata: async () => ({ date, recordCount: 789, unit: "wan_shares",
+        rows: [{ size_date: date, fund_code: "159000", current_size: "100.00" }] }),
+      fetchReport: async () => mixedFeed(all),
+    });
+  }});
+  assert.equal(floor, 787);
+  assert.deepEqual(result.applied, [mixedDay]);
+  assert.equal(result.attempts[0].written, 789);
+  assert.equal(shareRows(db, mixedDay).filter(r => r.src === "szse").length, 789);
+  assert.equal(before.length, 32);
+  assert.deepEqual(shareRows(db, mixedDay).filter(r => reits.includes(r.code)), before);
+  assert.equal(daySources(db, mixedDay).szse, true);
+  // 已入库的 ETF 不能被后续同条数、错代码的修订挤掉。
+  const wrong = { ...all, "159999": 100 };
+  delete wrong["158092"];
+  assert.equal(writeVerifiedSzseFeed(db, mixedDay, mixedFeed(wrong), nextMorning).code, "LOW_COVERAGE");
+  assert.equal(writeVerifiedSzseFeed(db, mixedDay, mixedFeed(all), { ...nextMorning, minCount: 790 }).code, "LOW_COVERAGE");
+}));
+
+test("仅排除名录、市场和专用代码段相符的 TS REIT，疑似 ETF 和未知行仍拦截", withDb(async db => {
+  const etfs = shares();
+  putShares(db, mixedDay, etfs);
+  const insert = db.prepare("INSERT OR REPLACE INTO fund(code,name,market,type) VALUES(?,?,?,?)");
+  const attempt = (values = etfs) => writeVerifiedSzseFeed(db, mixedDay, mixedFeed(values), nextMorning);
+  for (const [code, name, market, type, src] of [
+    ["180101", null, "SZ", null, "ts"], ["180101","未知基金","SZ",null,"ts"],
+    ["180101","REIT ETF","SZ","REITs","ts"], ["180102","基金REIT","SZ","ETF","ts"],
+    ["180103","基金REIT","SH",null,"ts"], ["180104","基金REIT","SZ",null,"szse"],
+    ["180100","基金REIT","SZ",null,"ts"], ["181000","基金REIT","SZ",null,"ts"],
+    ["182001","基金REIT","SZ",null,"ts"], ["159988","基金REIT","SZ",null,"ts"],
+    ["180105",undefined,"SZ",null,"ts"],
+  ]) {
+    if (name !== undefined) insert.run(code, name, market, type);
+    putShares(db, mixedDay, { [code]: { wan: 100, src } });
+    assert.equal(attempt().code, "LOW_COVERAGE", code);
+    db.prepare("DELETE FROM share WHERE code=?").run(code);
+  }
+  insert.run("180999", "REIT", "SZ", null);
+  putShares(db, mixedDay, { "180999": 100 });
+  assert.equal(attempt({...etfs, "180999": 5}).code, "INVALID_ROW");
+  const partial = { ...etfs, "159999": 100 };
+  delete partial["159000"];
+  assert.equal(attempt(partial).code, "LOW_COVERAGE");
+  assert.equal(daySources(db, mixedDay).szse, false);
+  assert.equal(shareRows(db, mixedDay).some(r => r.src === "szse"), false);
+}));

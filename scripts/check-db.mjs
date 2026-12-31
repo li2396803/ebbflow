@@ -10,21 +10,15 @@ try {
   const sources = db.prepare("SELECT 1 FROM share LIMIT 1").get();
   if (!sources) throw new Error("SQLite 缺少份额数据");
   console.log("SQLite 完整性检查通过");
-  // PR 临时诊断。仅读恢复副本的分组计数，不输出基金清单、份额或净值。
+  // PR 只读回放：对比已知代码和独立验真的 12/30 ETF 名单，仅输出汇总。
   if (process.env.GITHUB_EVENT_NAME === "pull_request") {
-    const rows = db.prepare(`
-      SELECT substr(s.code,1,3) AS prefix, s.src,
-        CASE WHEN f.name LIKE '%ETF%' OR f.type LIKE '%ETF%' THEN 'ETF'
-             WHEN f.name LIKE '%REIT%' OR f.type LIKE '%REIT%' THEN 'REIT'
-             WHEN f.name LIKE '%LOF%' OR f.type LIKE '%LOF%' THEN 'LOF'
-             WHEN f.code IS NULL THEN 'unknown' ELSE 'other' END AS category,
-        count(*) AS n, count(distinct f.code) AS named,
-        sum(CASE WHEN f.market='SZ' THEN 1 ELSE 0 END) AS sz
-      FROM share s LEFT JOIN fund f ON f.code=s.code
-      WHERE s.date=? AND s.code GLOB '1[0-9][0-9][0-9][0-9][0-9]'
-      GROUP BY prefix, s.src, category ORDER BY prefix, s.src, category
-    `).all("2026-12-30");
-    console.log("SZSE universe audit", JSON.stringify(rows));
+    const { knownSzseRows } = await import("../lib/szse-coverage.mjs");
+    const { createHash } = await import("node:crypto");
+    const codes = knownSzseRows(db,"2026-12-30").map(r=>r.code);
+    const sorted = [...new Set([...codes, "158092", "158102"])].sort();
+    const matches = createHash("sha256").update(sorted.join(",")).digest("hex") ===
+      "53c5a560e51fc70eff153fdfb3609407fb4264b9c6a25b95c43894b09ced1f12";
+    console.log("SZSE replay", JSON.stringify({known:codes.length, total:sorted.length, matches}));
   }
 } finally {
   db.close();
