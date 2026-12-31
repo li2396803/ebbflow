@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { exchangeCsvFilename, exchangeReports } from "../web/js/exchange.js";
-import { metaGet } from "../lib/db.mjs";
+import { metaGet, putShares } from "../lib/db.mjs";
+import { buildMeta } from "../lib/payloads.mjs";
+import { sseFallbackWarning } from "../scripts/update.mjs";
 import { recomputeAll } from "../lib/pipeline.mjs";
 import { mkUniverse, seedFunds, seedNavRows, seedShareRows, tmpDb } from "./helpers.mjs";
 
@@ -61,5 +63,34 @@ test("QDII 迟报时其他组独立计价，不把部分净值当作完整规模
     assert.deepEqual(result.qdii,{total:2,hit:1,scale:null,missing:["159002"]});
     assert.deepEqual(result.money,{total:1,hit:0,scale:null,missing:["159005"]});
     assert.deepEqual(result.other,{total:1,hit:1,scale:2,missing:[]});
+  } finally { cleanup(); }
+});
+
+test("上交所批次被拒不代表空表；告警与站点按同日实际入库来源计数", () => {
+  const { db, cleanup } = tmpDb("sse-attribution");
+  try {
+    seedShareRows(db, asOf, [["510111", 10, "sse"]]);
+    seedShareRows(db, target, [["510100", 100, "sse"], ["159100", 200, "szse"]]);
+    const ts = { "510100": 1, "159100": 2, "159101": 3 };
+    assert.equal(putShares(db, target, ts), 1);
+    for (const denied of [401, 403, 429]) {
+      const msg = sseFallbackWarning(db, target, { denied, empty: false, tsRows: 3 });
+      assert.ok(msg.includes("HTTP " + denied));
+      assert.ok(msg.includes(target));
+      assert.match(msg, /Tushare 返回 3 条.*上交所 1、深交所 1、Tushare 1 条/);
+      assert.doesNotMatch(msg, /返回 0 行|已用 Tushare 兜底|尚未发布/);
+    }
+    assert.deepEqual(buildMeta(db, { dates: [asOf, target] }).sourceCoverage.shares, { sse: 1, szse: 1, ts: 1 });
+  } finally { cleanup(); }
+});
+
+test("只有目标日确认空表时才报 0 行，抓取失败不推断发布状态", () => {
+  const { db, cleanup } = tmpDb("sse-empty");
+  try {
+    putShares(db, target, { "510100": 1, "159100": 2 });
+    const warning = (empty, denied = null) => sseFallbackWarning(db, target, { denied, empty, tsRows: 2 });
+    assert.match(warning(true), /上交所返回 0 行.*上交所 0、深交所 0、Tushare 2 条/);
+    assert.match(warning(true, 403), /本批请求遇到 HTTP 403.*上交所返回 0 行/);
+    assert.doesNotMatch(warning(false), /HTTP|返回 0 行|尚未发布/);
   } finally { cleanup(); }
 });

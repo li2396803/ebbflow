@@ -10,7 +10,7 @@ import { shareOnDate, navOnDate, hasToken, bindBudget, callStats } from "../lib/
 import { acquireLock, releaseLock, lockInfo } from "../lib/lock.mjs";
 import { assessDay, BAND } from "../lib/invariants.mjs";
 import { rebuild, refreshFunds, exportSeriesJson, ingestExchangeRange, ingestTushareRange, ingestTushareNav, ingestQuotes, detectShareEvents, etfCodes } from "../lib/pipeline.mjs";
-import { putEvents, markDaySource, fillFundNames } from "../lib/db.mjs";
+import { putEvents, markDaySource, fillFundNames, shareSourceCounts } from "../lib/db.mjs";
 import { putNav } from "../lib/db.mjs";
 import { readMarketDays } from "../lib/market.mjs";
 import { recoverQdii } from "../lib/qdii-nav.mjs";
@@ -196,6 +196,14 @@ export async function healRecentNav(db, { days, maxDays = 12, fetchNav = navOnDa
   return result;
 }
 
+// 批次被拒不代表目标日期返回空表；Tushare 快照也不会覆盖已入库的交易所份额。
+export function sseFallbackWarning(db, date, { denied, empty, tsRows }) {
+  const { sse = 0, szse = 0, ts = 0 } = shareSourceCounts(db, date);
+  const batch = denied ? `上交所本批请求遇到 HTTP ${denied}` : "上交所本批无新增快照";
+  const result = empty ? "上交所返回 0 行" : "本次未更新上交所快照";
+  return `${batch}；${date} ${result}，Tushare 返回 ${tsRows} 条；库内份额来源：上交所 ${sse}、深交所 ${szse}、Tushare ${ts} 条`;
+}
+
 async function run({ quiet = false, lookback = 15 } = {}) {
   const t0 = Date.now();
   const db = openDb();
@@ -266,10 +274,11 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   const days = candidateDates(from, end);
   let sseDays = 0, sseDenied = null;
   const sseNames = new Map();
+  const sseEmpty = new Set();
   await mapLimit(days, 4, async (d) => {
     try {
       const r = await fetchSseDay(d);
-      if (!r) return;
+      if (r === null) { sseEmpty.add(d); return; }
       for (const [c, nm] of Object.entries(r.names ?? {})) if (!sseNames.has(c)) sseNames.set(c, nm);
       putShares(db, d, Object.fromEntries(Object.entries(r.shares).map(([c, w]) => [c, { wan: w, src: "sse" }])));
       markDaySource(db, d, "sse"); // 交易日轴依赖这个标志，漏了会让新的一天永远进不了轴
@@ -293,11 +302,9 @@ async function run({ quiet = false, lookback = 15 } = {}) {
           return false;
         }
       })();
-      // 当天（北京）的数据交易所还没发布，抓不到属正常——计入 info，不算告警。
-      // 上交所是 T+1 早 8 点发布，所以「今天」这一天在当晚运行里必然是空的。
-      const notYetPublished = d >= bjNow;
+      // 当天可能尚未发布，仍计入 info；请求失败本身不能证明未发布。
       if (haveEvening) note.push(`上交所 ${d} 本次重抓失败（该日已入库，忽略）：${String(e.message || e).slice(0, 30)}`);
-      else if (notYetPublished) note.push(`上交所 ${d} 尚未发布（T+1 早 8 点），本次跳过`);
+      else if (d >= bjNow) note.push(`上交所 ${d} 本次抓取失败，发布状态未知`);
       else warn.push(`上交所 ${d} 失败`);
     }
   });
@@ -393,9 +400,8 @@ async function run({ quiet = false, lookback = 15 } = {}) {
     }
   }
 
-  // 2.2) 哨兵：交易所接口「坏了」和「今天没数据」表现一样——都是 200 + 空结果。
-  //      判据：交易所对某日返回 0 行，而 Tushare 同日有大量数据 → 是接口变了，不是市场没开。
-  //      命中就用 Tushare 补上，别让站点空一天，同时留下警告。
+  // 2.2) 哨兵：本批未取得上交所快照时，用完整的 Tushare 快照补缺。
+  //      抓取状态和合并后的实际来源分开报告，不把请求失败当成合法空表。
   if (hasToken() && sseDays === 0 && days.length) {
     const floor = Math.max(COLD_START_MIN_CODES, Math.round((recentCoverageMedian(db) ?? 0) * BAND.minRatio));
     let suspect = null;
@@ -410,8 +416,9 @@ async function run({ quiet = false, lookback = 15 } = {}) {
       const { date: d, rows } = suspect;
       putShares(db, d, Object.fromEntries([...rows].map(([c, w]) => [c, { wan: w, src: "ts" }])));
       markDaySource(db, d, "ts");
-      warn.push(`交易所接口疑似异常：${d} 上交所返回 0 行，Tushare 有 ${rows.size} 只，已用 Tushare 兜底`);
-      if (!quiet) log(`⚠ 上交所接口疑似异常（${d} 返回空但 Tushare 有数据），已兜底`);
+      const msg = sseFallbackWarning(db, d, { denied: sseDenied, empty: sseEmpty.has(d), tsRows: rows.size });
+      warn.push(msg);
+      if (!quiet) log(`⚠ ${msg}`);
     }
   }
 
