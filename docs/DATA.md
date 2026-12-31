@@ -3,12 +3,12 @@
 | 数据 | 首选 | 兜底 |
 | --- | --- | --- |
 | 沪市每日份额 | 上交所 `commonQuery.do`（T+1 日 08:00 前后发布） | Tushare `fund_share` |
-| 深市每日份额 | 深交所 `ShowReport/data`（当日约 21:00，仅最新报告日） | Tushare `fund_share` |
+| 深市每日份额 | 深交所 ETF 历史规模官方 JSON 首页 + XLSX（T+1 复核） | Tushare `fund_share` |
 | 单位净值 / 名录 / 行情 | Tushare（无交易所等价公开接口） | — |
 | 校验与补缺 | Tushare 交叉校验（`reconcile`），缺口回补（`backfill`） | — |
 
 份额以交易所披露为准（`src=sse|szse` 优先级 1），Tushare 行只在交易所缺该代码/该日时生效（`src=ts` 优先级 2）。
-交易日轴仍以「沪市官方数据到位」为准：沪市未发布时，深市当日快照会先入库等待，第二天被自动激活。
+交易日轴与估值发布时间分开判定。仅有深市报表不能单独触发入轴。
 
 # 数据说明 · 口径、字段与质量
 
@@ -101,13 +101,13 @@ market_type.*   = 同上，按 fund.type 分组
 
 ## 2. 数据源能力矩阵
 
-本项目只有**两个**数据源。深交所官方接口只有「当前规模」快照、无法回溯，已弃用，
-深市份额与净值统一由 Tushare 提供。
+深市份额使用可指定交易日的[深交所历史报表](SZSE-RECOVERY.md)，不从基金列表的报告日推算交易日。ETF 整表校验不把经确认的深市 REIT 当作应披露的 ETF。
 
 | 来源 | 接口 | 字段 | 单位 | 可回溯 | 在本项目中的角色 |
 | --- | --- | --- | --- | --- | --- |
 | 上交所 | `query.sse.com.cn/commonQuery.do`，`sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L`，`STAT_DATE=YYYY-MM-DD` | `TOT_VOL` | 万份（整数） | ✅ 任意历史交易日 | 沪市主数据源（官方口径）；日常近 15 日增量 + 全量回补 |
-| Tushare Pro | `fund_share`（按 `ts_code` 或 `trade_date`） | `fd_share` | 万份，4 位小数 | ✅ 一般 5 年以上（受积分限制） | **深市唯一来源**；沪市补缺与第二参照 |
+| 深交所 | `scsj_fund_jjgm`，`jjlb=ETF` | 基金规模 | 依表头换算为万份 | ✅ | 深市官方份额，日期、代码和总数交叉核实 |
+| Tushare Pro | `fund_share`（按 `ts_code` 或 `trade_date`） | `fd_share` | 万份，4 位小数 | ✅ 一般 5 年以上（受积分限制） | 沪深份额补缺及独立比对 |
 | Tushare Pro | `fund_nav`（按 `ts_code` 或 `trade_date`） | `unit_nav` | 元/份 | ✅ | 金额口径（`scale` / `flow`） |
 | Tushare Pro | `fund_daily`（按 `trade_date`，全市场） | `close / pct_chg / vol / amount` | 元 / % / 手 / 千元 | ✅ | 折溢价、成交额、换手率（`quote` 表） |
 | Tushare Pro | `fund_basic`（`market="E"`） | 名称/类型/上市日 | — | — | 刷新 `fund` 名录（每周一次） |
@@ -151,10 +151,8 @@ market_type.*   = 同上，按 fund.type 分组
 
 两条容易踩的细节：
 
-- **交易日轴由 `dayinfo.has_sse=1` 决定**（`tradingDates()`），不是 `share` 里出现过的所有日期：
-  Tushare 会在季末/非交易日披露份额，那些日期不进入看板序列（`share` 有 1288 个日期，序列轴 1212 天）。
-- **来源优先级**：`sse`（=1）> `ts`（=2）；同 `(code,date)` 只保留一行，低优先级不覆盖高优先级。
-  `szse` 仅旧库历史残留，新流程不再写入。
+- **交易日轴**由 `tradingDates()` 判定。上交所披露、或 Tushare 份额达到门槛且有当日行情，才可作为候选；仍需通过两市覆盖和净值检查。
+- **来源优先级**：`sse` 和 `szse`（=1）均优先于 `ts`（=2）；同 `(code,date)` 只保留一行，低优先级不覆盖高优先级。
 
 ---
 
@@ -178,10 +176,9 @@ market_type.*   = 同上，按 fund.type 分组
 
 ---
 
-## 5. 交叉校验（沪市两口径）
+## 5. 沪深份额交叉校验
 
-数据源只有两个，校验比较的是**同一天的两种口径**：交易所（`src=sse`，官方披露）
-vs Tushare（`src=ts`；优先现抓，拿不到才用库里的行）。深市没有交易所侧可比，不在逐只比对范围内。
+校验比较同一天、同一代码的交易所份额（`src=sse|szse`）与 Tushare 份额。无交易所侧记录的市场不算验证通过。
 
 `npm run reconcile` 做两件事：
 
@@ -189,9 +186,7 @@ vs Tushare（`src=ts`；优先现抓，拿不到才用库里的行）。深市�
 2. **小类层再比**：分别用两侧份额重算小类，但**只用两侧都有值的公共成分**（`covered`），
    避免把「覆盖率差异」误判成「数值分歧」；同时比较方向并指出谁偏离。
 
-**退出码**：`0` 都在容差内 / `1` 存在 >1% 分歧 / `2` 无法校验（无交易日或 Tushare 不可用）。
-
-> 旧库若残留 `src='szse'` 行，校验侧会把它并入「交易所侧」参与比对 —— 兼容行为，不影响新数据判断。
+**退出码**：`0` 都在容差内 / `1` 存在 >1% 分歧 / `2` 无法校验（例如没有公共记录）。
 
 产出 `data/quality.json`（同时被适配进 `site/data/quality.json` 供前端展示），关键字段：
 
@@ -269,8 +264,7 @@ legacy/                            # 同构的 legacy 口径子树（含自己�
 7. **债券 ×100**：跨大类比规模时记得这是折算口径，不是真实份额；`scale` / `flow` / `market` 不受影响。
 8. **精度差异**：交易所给整数万份、Tushare 给 4 位小数。小量级 ETF 容易出现 ≤1% 的相对差，
    属正常范围（`reconcile` 的 0.1%/1% 分档就是为此设计的）。
-9. **旧库里的 `src='szse'` 行**：v3 之前抓的深交所快照，新流程不再写入。不影响展示数值；
-   如需清理：`DELETE FROM share WHERE src='szse'; UPDATE dayinfo SET has_szse=0;`。
+9. **深市来源**：`src='szse'` 也用于通过校验的历史表，不能批量清除。核实某日是否已复核时看 `szse.verified:<日期>` 凭证和实际官方行数。
 10. **行情（`quote`）历史仍在回补**：每日增量只补「当日」，更早的日期靠
     `npm run quotes`（`scripts/backfill-quotes.mjs`）。未回补日期的 `price/premium/pctChg/amount/turnover` 为 `null`，
     其余口径不受影响。

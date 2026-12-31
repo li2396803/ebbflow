@@ -439,6 +439,12 @@ test("ETF 报表按 ETF 范围验全：787 个已知代码加两只新基金，3
   markDaySource(db, mixedDay, "ts");
   const before = shareRows(db, mixedDay).filter(r => reits.includes(r.code));
   const all = {...etfs, "158092": 200, "158102": 300};
+  for (const override of [{countEvidence: "caller"}, {rawSha256: null}, {expectedCount: 788}]) {
+    assert.equal(writeVerifiedSzseFeed(db, mixedDay, { ...mixedFeed(all), ...override }, nextMorning).code, "LOW_COVERAGE");
+  }
+  assert.equal(writeVerifiedSzseFeed(db, mixedDay,
+    { ...mixedFeed(all), fetchedAt: "2026-12-31T00:59:59Z" }, nextMorning).code, "PENDING_PUBLICATION");
+  assert.equal(daySources(db, mixedDay).szse, false);
   const options = { ...nextMorning, todayDate: "2026-12-31", beforeMorning: false };
   let floor;
   const result = await recoverSzseOfficial(db, { ...options, fetchReport: async (date, opts) => {
