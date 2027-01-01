@@ -3,6 +3,7 @@ import test from "node:test";
 import { loadShares, loadSeries, numericChecks, officialCountsFromShares } from "../lib/invariants.mjs";
 import { createMetricContext, dailyFlow, etfRangeMetrics } from "../lib/metrics.mjs";
 import { recomputeAll } from "../lib/pipeline.mjs";
+import { buildSubs } from "../lib/payloads.mjs";
 import { outsideListing, roster, withdrawn } from "../lib/roster.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { mkUniverse, readSeries, seedFunds, seedNavRows, seedShareRows, tmpDb } from "./helpers.mjs";
@@ -94,4 +95,45 @@ test("清算日起退出市场和小类，保留最后运作日及交易所原�
   } finally {
     cleanup();
   }
+});
+
+test("跨年上市：12/30 的募集份额保留在全市场，12/31 才进小类且首日不计申购", () => {
+  const { db, cleanup } = tmpDb("year-end-listing");
+  try {
+    const dates = ["2026-12-30", "2026-12-31", "2027-01-04"];
+    const codes = ["158092", "158102"];
+    const universe = mkUniverse({ 新发: { codes } });
+    seedFunds(db, codes);
+    for (const [i, date] of dates.entries()) {
+      seedShareRows(db, date, codes.map(code => [code, (i + 1) * 10000, "szse"]));
+      seedNavRows(db, date, codes.map(code => [code, 1]));
+    }
+    for (const legacy of [false, true]) {
+      recomputeAll(db, { dates, universe, legacy });
+      const series = readSeries(db, legacy ? "series" : "series_v2");
+      const rows = dates.map(date => series.get("新发|" + date));
+      assert.deepEqual(rows.map(r => r.scale), [null, 4, 6]);
+      assert.deepEqual(rows.map(r => r.flow), [null, null, 2]);
+      const store = { dates: dates.slice(0, 1), subs: { 新发: { shares: [null], scale: [null], flow: [null], coverage: [null] } } };
+      const detail = buildSubs(db, store, universe).新发;
+      assert.equal(detail.etfs.length, 2);
+      for (const e of detail.etfs) {
+        assert.equal(e.listDate, dates[1]);
+        assert.equal(e.scale, null);
+        assert.equal(e.nav, null);
+      }
+    }
+    const market = db.prepare("SELECT shares, etfs FROM market WHERE scope='SZ' ORDER BY date").all();
+    assert.deepEqual(market.map(r => [r.shares, r.etfs]), [[2, 2], [4, 2], [6, 2]]);
+    for (const code of codes) assert.deepEqual([...dailyFlow(createMetricContext(db, dates), code)], [NaN, NaN, 1]);
+  } finally { cleanup(); }
+});
+
+test("530080 按 12/31 摘牌公告展示，统计仍从 11/16 清算日退出", () => {
+  const entry = roster.find(r => r.code === "530080");
+  assert.equal(entry.delisted, "2026-12-31");
+  assert.match(entry.url, /20261230_10842834/);
+  assert.match(entry.liquidationUrl, /530080_20261217/);
+  assert.equal(withdrawn(entry.code, "2026-11-13"), false);
+  assert.equal(withdrawn(entry.code, "2026-11-16"), true);
 });
