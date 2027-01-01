@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { metaGet } from "../lib/db.mjs";
 import { loadShares, loadSeries, numericChecks, officialCountsFromShares } from "../lib/invariants.mjs";
 import { createMetricContext, dailyFlow, etfRangeMetrics, subCoverage } from "../lib/metrics.mjs";
 import { recomputeAll } from "../lib/pipeline.mjs";
@@ -95,6 +96,33 @@ test("清算日起退出市场和小类，保留最后运作日及交易所原�
   } finally {
     cleanup();
   }
+});
+
+test("512360 停牌不等于清算：12/31 起保留官方份额，不再虚报净值缺口", () => {
+  const { db, cleanup } = tmpDb("year-end-liquidation");
+  try {
+    const dates = ["2026-12-29", "2026-12-30", "2026-12-31"];
+    const codes = ["512360", "510300", "510050"];
+    const universe = mkUniverse({ 组合: { codes } });
+    seedFunds(db, codes);
+    for (const date of dates) {
+      seedShareRows(db, date, codes.map(code => [code, 10000, "sse"]));
+      seedNavRows(db, date, (date === dates[2] ? ["510300"] : codes).map(code => [code, 1]));
+    }
+    for (const legacy of [false, true]) {
+      const missing = [];
+      recomputeAll(db, { dates, universe, legacy, onMissingNav: r => missing.push(r.code) });
+      assert.deepEqual(missing, ["510050"]);
+      assert.deepEqual(metaGet(db, "pricing:latest").other.missing, missing);
+      const series = readSeries(db, legacy ? "series" : "series_v2");
+      assert.deepEqual(dates.map(d => series.get("组合|" + d).coverage), [1, 1, 0.5]);
+    }
+    const rows = db.prepare("SELECT etfs, nav_etfs, nav_weight FROM market WHERE scope='SH' ORDER BY date").all();
+    assert.deepEqual(rows.map(r => [r.etfs, r.nav_etfs, r.nav_weight]), [[3, 3, null], [3, 3, 1], [2, 1, 0.5]]);
+    assert.equal(loadShares(db, dates).get(dates[2]).get("512360").src, "sse");
+    assert.deepEqual([...createMetricContext(db, dates).shares.get("512360")], [10000, 10000, NaN]);
+    assert.equal(roster.find(r => r.code === "512360").liquidation, dates[2]);
+  } finally { cleanup(); }
 });
 
 test("跨年上市：12/30 的募集份额保留在全市场，12/31 才进小类且首日不计申购", () => {
