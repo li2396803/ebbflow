@@ -31,7 +31,16 @@ try {
       recent:subset.filter(r=>r.date>="2026-11-01").length});
     console.log("LISTING IMPACT", JSON.stringify(Object.fromEntries(["sse","szse","ts"].map(src =>
       [src,group(rows.filter(r=>r.src===src))]))));
-    const samples=rows.filter(r=>r.src!=="ts" && r.priced).slice(0,8);
+    const { tradingDates } = await import("../lib/db.mjs");
+    const { loadShares,filterIsolated,officialCountsFromShares,resolveMarketModes,matchesShareMode } = await import("../lib/invariants.mjs");
+    const dates = tradingDates(db);
+    const filtered = filterIsolated(loadShares(db, dates), dates);
+    const modes = resolveMarketModes({ dates, official:officialCountsFromShares(filtered), db });
+    const eligible = rows.filter(r => matchesShareMode(r.code,filtered.get(r.date)?.get(r.code),modes.get(r.date)));
+    const priced = eligible.filter(r=>r.priced);
+    const conflict = db.prepare("SELECT COUNT(DISTINCT f.code) n FROM fund f WHERE f.list_date IS NOT NULL AND f.name LIKE '%ETF%' AND EXISTS(SELECT 1 FROM quote q WHERE q.code=f.code AND q.date<f.list_date AND q.close>0)").get().n;
+    console.log("LISTING APPLIED",JSON.stringify({effective:group(eligible), priced:group(priced), conflict, last:eligible[0]?.date}));
+    const samples=[...new Map(priced.map(r=>[r.code,r])).values()].slice(0,8);
     console.log("LISTING NOTICE CHECK",JSON.stringify(samples.map(r=>[r.code,r.date,r.list_date])));
   }
   console.log("SQLite 完整性检查通过");
