@@ -18,7 +18,7 @@ import path from "node:path";
 import { openDb, dbStats, axisDiagnostics, dayCoverage } from "../lib/db.mjs";
 import { loadShares as loadSharesRaw } from "../lib/invariants.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
-import { outsideListing } from "../lib/roster.mjs";
+import { listingDates, outsideListing } from "../lib/roster.mjs";
 import { loadShares, loadSeries, officialCountsFromShares, resolveMarketModes, matchesShareMode, numericChecks, suspiciousJumps, BAND, detectUnitOutliers, filterIsolated } from "../lib/invariants.mjs";
 import { projectRoot, readJsonFile } from "../lib/cli.mjs";
 
@@ -105,6 +105,7 @@ function checkDb() {
     const shares = filterIsolated(loadShares(db, dates), dates);
     const official = officialCountsFromShares(shares);
     const modes = resolveMarketModes({ dates, official, db });
+    const listDate = listingDates(db);
     const UL = loadUniverse({ taxonomy: "legacy" });
     for (const [label, U, table] of [
       ["legacy", UL, "series"],
@@ -116,7 +117,7 @@ function checkDb() {
         record(`C. ${label} 序列 = 成分之和`, false, [`${table} 为空`]);
         continue;
       }
-      const r = numericChecks({ universe: U, dates, sharesByDate: shares, stored, modes });
+      const r = numericChecks({ universe: U, dates, sharesByDate: shares, stored, modes, listDate });
       record(
         `C. ${label} 序列 = 成分之和`,
         r.mismatches.length === 0,
@@ -157,7 +158,6 @@ function checkDb() {
       for (const d of sampleDates) {
         navByDate.set(d, new Map(db.prepare("SELECT code, nav FROM nav WHERE date=?").all(d).map((r) => [r.code, r.nav])));
       }
-      const listDate = new Map(db.prepare("SELECT code, list_date FROM fund WHERE list_date IS NOT NULL").all().map((r) => [r.code, r.list_date]));
       const events = new Map();
       for (const r of db.prepare("SELECT code, date, ratio FROM event").all()) {
         let l = events.get(r.code);
@@ -190,7 +190,7 @@ function checkDb() {
           const mode = modes.get(d) ?? { sh: "all", sz: "all" };
           const modePrev = modes.get(prevD) ?? { sh: "all", sz: "all" };
           const pick = (m, code, mo, date) => {
-            if (outsideListing(code, date)) return null;
+            if (outsideListing(code, date, listDate)) return null;
             const r = m?.get(code);
             return matchesShareMode(code, r, mo) ? r : null;
           };
@@ -267,7 +267,6 @@ function checkDb() {
         for (const e of l) if (e.date > date && e.ratio > 0) f *= e.ratio;
         return f;
       };
-      const listDates = new Map(db.prepare("SELECT code, list_date FROM fund WHERE list_date IS NOT NULL").all().map((r) => [r.code, r.list_date]));
       const bad = [];
       let points = 0;
       for (const code of sample) {
@@ -277,9 +276,9 @@ function checkDb() {
         let prevWan = null;
         let prevD = null;
         for (const d of dates) {
-          const w = outsideListing(code, d) ? null : sh.get(d);
+          const w = outsideListing(code, d, listDate) ? null : sh.get(d);
           const nav = nv.get(d);
-          if (w != null && prevWan != null && nav != null && nav > 0 && listDates.get(code) !== d) {
+          if (w != null && prevWan != null && nav != null && nav > 0 && listDate.get(code) !== d) {
             const mt = factor(code, d);
             const mp = factor(code, prevD);
             const flow = ((w - prevWan * (mt > 0 ? mp / mt : 1)) / 1e4) * nav;
@@ -344,8 +343,8 @@ function checkDb() {
               const n0 = db.prepare("SELECT nav FROM nav WHERE code=? AND date=?").get(e.code, from)?.nav ?? null;
               const s1 = db.prepare("SELECT wan FROM share WHERE code=? AND date=?").get(e.code, last)?.wan ?? null;
               const n1 = db.prepare("SELECT nav FROM nav WHERE code=? AND date=?").get(e.code, last)?.nav ?? null;
-              const end = !outsideListing(e.code, last) && s1 != null && n1 != null ? (s1 / 1e4) * n1 : null;
-              const start = !outsideListing(e.code, from) && s0 != null && n0 != null ? (s0 / 1e4) * n0 : null;
+              const end = !outsideListing(e.code, last, listDate) && s1 != null && n1 != null ? (s1 / 1e4) * n1 : null;
+              const start = !outsideListing(e.code, from, listDate) && s0 != null && n0 != null ? (s0 / 1e4) * n0 : null;
               const chg = end != null && start != null && start > 0 ? ((end - start) / start) * 100 : null;
               checked++;
               const close = (a, b, tol) => (a == null && b == null) || (a != null && b != null && Math.abs(a - b) <= tol);
