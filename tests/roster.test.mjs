@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { loadShares, loadSeries, numericChecks, officialCountsFromShares } from "../lib/invariants.mjs";
-import { createMetricContext, dailyFlow, etfRangeMetrics } from "../lib/metrics.mjs";
+import { createMetricContext, dailyFlow, etfRangeMetrics, subCoverage } from "../lib/metrics.mjs";
 import { recomputeAll } from "../lib/pipeline.mjs";
 import { buildSubs } from "../lib/payloads.mjs";
-import { outsideListing, roster, withdrawn } from "../lib/roster.mjs";
+import { listingDates, outsideListing, roster, withdrawn } from "../lib/roster.mjs";
 import { loadUniverse } from "../lib/universe.mjs";
 import { mkUniverse, readSeries, seedFunds, seedNavRows, seedShareRows, tmpDb } from "./helpers.mjs";
 
@@ -136,4 +136,68 @@ test("530080 按 12/31 摘牌公告展示，统计仍从 11/16 清算日退出",
   assert.match(entry.liquidationUrl, /530080_20261217/);
   assert.equal(withdrawn(entry.code, "2026-11-13"), false);
   assert.equal(withdrawn(entry.code, "2026-11-16"), true);
+});
+
+test("名录已有上市日的非公告成分：两版均保留原表和市场存量，不提前计价或计申购", () => {
+  const { db, cleanup } = tmpDb("catalog-listing");
+  try {
+    const dates = ["2023-09-14", "2023-09-15", "2023-09-18"];
+    const code = "588030", other = "510300";
+    const universe = mkUniverse({ 组合: { codes: [code, other] } });
+    seedFunds(db, [code, other]);
+    db.prepare("UPDATE fund SET list_date=? WHERE code=?").run(dates[1], code);
+    for (const [i, date] of dates.entries()) {
+      seedShareRows(db, date, [[code, (i + 1) * 10000, "sse"], [other, 10000, "sse"]]);
+      seedNavRows(db, date, [[code, 1], [other, 1]]);
+    }
+    for (const legacy of [true, false]) {
+      recomputeAll(db, { dates, universe, legacy });
+      const table = legacy ? "series" : "series_v2";
+      const series = readSeries(db, table);
+      const rows = dates.map(d => series.get("组合|" + d));
+      assert.deepEqual(rows.map(r => r.scale), [1, 3, 4]);
+      assert.deepEqual(rows.map(r => r.flow), [null, 0, 1]);
+      const sharesByDate = loadShares(db, dates);
+      const checks = { dates, universe, sharesByDate, stored: loadSeries(db, table), listDate: listingDates(db) };
+      assert.deepEqual(numericChecks(checks).mismatches, []);
+      checks.stored.set("组合|" + dates[0], 2);
+      assert.equal(numericChecks(checks).mismatches.length, 1);
+      assert.equal(sharesByDate.get(dates[0]).get(code).wan, 10000);
+      const navsByDate = new Map(dates.map(d => [d, new Map([[other, 1]])]));
+      const coverage = subCoverage({ ...checks, navsByDate });
+      assert.deepEqual(coverage.get("组合").slice(0, 2), [1, 0.5]);
+      assert.equal(db.prepare("SELECT shares FROM market WHERE date=? AND scope='ALL'").get(dates[0]).shares, 2);
+      const store = { dates: [dates[0]], subs: { 组合: { shares: [1], scale: [1], flow: [null], coverage: [1] } } };
+      const sub = buildSubs(db, store, universe).组合;
+      const e = sub.etfs.find(row => row.code === code);
+      assert.deepEqual([e.listDate, e.scale, e.nav], [dates[1], null, null]);
+      assert.deepEqual(sub.navCoverage, { hit: 1, total: 1 });
+    }
+    const ctx = createMetricContext(db, dates);
+    assert.deepEqual([...dailyFlow(ctx, code)], [NaN, NaN, 1]);
+    assert.equal(etfRangeMetrics(ctx, code, { i0: 0, i1: 2 }).scaleStart, null);
+  } finally { cleanup(); }
+});
+
+test("上市边界：公告优先；缺失、无效或与此前成交冲突的名录日期不能抹掉历史", () => {
+  const { db, cleanup } = tmpDb("catalog-conflict");
+  try {
+    const date = "2026-12-30";
+    const codes = ["158092", "158102", "510300", "510050", "159915"];
+    seedFunds(db, codes);
+    const set = db.prepare("UPDATE fund SET list_date=? WHERE code=?");
+    set.run("2026-12-01", "158092");
+    set.run("2027-01-04", "158102");
+    set.run("2027-02-30", "510300");
+    set.run("2027-01-05", "159915");
+    db.prepare("INSERT INTO quote(code,date,close) VALUES(?,?,?)").run("159915", "2026-12-29", 1);
+    seedShareRows(db, date, codes.map(code => [code, 10000, code.startsWith("5") ? "sse" : "szse"]));
+    seedNavRows(db, date, codes.map(code => [code, 1]));
+    const ctx = createMetricContext(db, [date]);
+    for (const code of codes.slice(0, 2)) assert.equal(ctx.listDate.get(code), "2026-12-31");
+    for (const code of codes.slice(2)) {
+      assert.equal(ctx.listDate.has(code), false);
+      assert.equal(etfRangeMetrics(ctx, code, { i0: 0, i1: 0 }).scaleEnd, 1);
+    }
+  } finally { cleanup(); }
 });
