@@ -20,6 +20,7 @@ import { loadUniverse } from "../lib/universe.mjs";
 import { isMain, projectRoot } from "../lib/cli.mjs";
 import { loadVerifiedSzseFeeds } from "./szse-publish.mjs";
 import { recoverSzseOfficial } from "../lib/szse-recovery.mjs";
+import { trading } from "../ops/watchdog/calendar.mjs";
 
 const UNIVERSE = loadUniverse();
 const SUB = UNIVERSE.SUB;
@@ -32,6 +33,19 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 // 依据：2021 年沪深 ETF 合计约 1100 只，2026 年约 1750 只；500 是明显偏低但仍能排除
 // 「1 / 32 / 99 行」这类残缺响应的安全下限（docs/AUDIT-PIPELINE.md P1-7）。
 const COLD_START_MIN_CODES = 500;
+
+// 复市早上可能还没有当天快照，春节前的最后一个交易日已在十个自然日之外。
+// 只用已核实的休市日换取更早的候选，不增加原十天窗口的请求上限。
+export function snapshotDates(end = new Date().toISOString().slice(0, 10)) {
+  const since = back => new Date(Date.parse(end) - back * 86400000).toISOString().slice(0, 10);
+  const recent = candidateDates(since(9), end).reverse();
+  const extended = candidateDates(since(14), end).reverse();
+  try {
+    return extended.filter(d => trading(d)).slice(0, recent.length);
+  } catch {
+    return recent; // 日历未覆盖时保留原先的工作日探测，不阻断正常更新。
+  }
+}
 
 /** 近 20 个交易日的覆盖中位数（沪深合计只数）；库里没有历史时返回 null */
 function recentCoverageMedian(db) {
@@ -231,10 +245,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
       const expected = recentCoverageMedian(db);
       tsSnapshot.expected = expected;
       const floor = Math.max(COLD_START_MIN_CODES, Math.round((expected ?? 0) * BAND.minRatio));
-      const probe = new Date();
-      for (let back = 0; back < 10 && !anchor; back++) {
-        const d = new Date(probe.getTime() - back * 86400000).toISOString().slice(0, 10);
-        if ([0, 6].includes(new Date(d + "T00:00:00Z").getUTCDay())) continue;
+      for (const d of snapshotDates()) {
         const m = await shareOnDate(d);
         if (!m.size) {
           tsSnapshot.skipped.push({ date: d, rows: 0, state: "empty" });
@@ -254,8 +265,9 @@ async function run({ quiet = false, lookback = 15 } = {}) {
         const navs = await navOnDate(d);
         if (navs.size) putNav(db, [...navs].map(([c, v]) => [c, d, v]));
         if (!quiet) log(`Tushare ${d}：份额 ${m.size} 只 / 净值 ${navs.size} 只（沪深全市场）`);
+        break;
       }
-      if (!anchor) warn.push("Tushare 近 10 天没有一天出齐（或全部为空），本次未取得完整的 Tushare 基准");
+      if (!anchor) warn.push("Tushare 近期候选日数据均不完整或为空，本次未取得完整的 Tushare 基准");
     } catch (e) {
       warn.push(`Tushare 抓取失败：${String(e.message || e).slice(0, 90)}`);
     }
@@ -405,7 +417,7 @@ async function run({ quiet = false, lookback = 15 } = {}) {
   if (hasToken() && sseDays === 0 && days.length) {
     const floor = Math.max(COLD_START_MIN_CODES, Math.round((recentCoverageMedian(db) ?? 0) * BAND.minRatio));
     let suspect = null;
-    for (const d of [...days].reverse().slice(0, 3)) {
+    for (const d of snapshotDates(end).filter(date => date >= from).slice(0, 3)) {
       try {
         const r = await shareOnDate(d);
         const n = r?.size ?? 0;
