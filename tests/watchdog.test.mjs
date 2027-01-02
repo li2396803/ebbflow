@@ -123,6 +123,20 @@ test("2027 境内休市及跨年补跑按官方交易日计算", () => {
 });
 
 
+test("春节复市：72 小时内无运行记录时不派补偿，早晚常规更新照跑", async () => {
+  const f = fixture({ runs: [] });
+  const am = Date.parse("2027-02-15T02:47Z"), pm = Date.parse("2027-02-15T15:47Z");
+  assert.equal(slotFor(am, "am").target, "2027-02-04");
+  assert.equal(slotFor(pm, "pm").target, "2027-02-15");
+  assert.equal(slotFor(Date.parse("2027-02-16T02:47Z"), "am").target, "2027-02-15");
+  for (const [time, schedule] of [[am, "17 2 * * 1-6"], [pm, "17 15 * * 1-5"]]) {
+    await assert.rejects(tick(time, enabled, time, f.request), /incomplete-runs/);
+    const result = await check({ ...native, SCHEDULE: schedule }, time - 30 * 60000, f.request);
+    assert.deepEqual(result, { run: true, reason: "native-fallback" });
+  }
+  assert.deepEqual(f.sent, []);
+});
+
 test("默认只读、时间漂移、节后漏抓及晚间预取", async () => {
   const f = fixture();
   for (const value of [undefined, "false", true, "1"]) {

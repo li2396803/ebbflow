@@ -8,10 +8,22 @@ import { openDb, putShares, putNav, putQuotes, markDaySource, axisDiagnostics, n
 import { rejects } from "node:assert/strict";
 import { putMarket } from "../../lib/db.mjs";
 import { navOnDate } from "../../lib/tushare.mjs";
-import { healRecentNav } from "../../scripts/update.mjs";
+import { healRecentNav, snapshotDates } from "../../scripts/update.mjs";
 import { backfillTushare } from "../../scripts/backfill.mjs";
 import { backfillNav } from "../../scripts/backfill-nav.mjs";
 import { checkDbIntegrity, snapshotDb } from "../../scripts/snapshot-db.mjs";
+
+test("Tushare 快照：春节复市日可回查节前，日历未覆盖时保留十天工作日窗口", () => {
+  assertDeepEq(snapshotDates("2027-02-15"), ["2027-02-15", "2027-02-04", "2027-02-03", "2027-02-02", "2027-02-01"]);
+  assertDeepEq(snapshotDates("2026-02-24").slice(0, 2), ["2026-02-24", "2026-02-13"]);
+  assertDeepEq(snapshotDates("2027-02-16").slice(0, 3), ["2027-02-16", "2027-02-15", "2027-02-04"]);
+  const jan = snapshotDates("2027-01-04");
+  assertDeepEq(jan.slice(0, 2), ["2027-01-04", "2026-12-31"]);
+  assertEq(jan.length, 6, "回溯休市日不能增加请求上限");
+  assertDeepEq(snapshotDates("2025-01-06"), [
+    "2025-01-06", "2025-01-03", "2025-01-02", "2025-01-01", "2024-12-31", "2024-12-30",
+  ]);
+});
 
 test("回补：单日未入库的基金不会被判为已完成", async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ebbflow-backfill-"));
